@@ -69,5 +69,34 @@ class UnrotateTest(unittest.TestCase):
             self.assertEqual(back.tolist(), [[6.0, 1.0]], rotate)
 
 
+
+class PreprocessTest(unittest.TestCase):
+    def test_reads_preprocess_defaults_and_modes(self):
+        root = Path(tempfile.mkdtemp())
+        m0 = dm.read(make_model(root, "m0"))
+        self.assertEqual(m0["preprocess"], {"mode": "stretch"})
+        m1 = dm.read(make_model(root, "m1", robot={"preprocess": {"mode": "letterbox"}}))
+        self.assertEqual(m1["preprocess"], {"mode": "letterbox", "pad_value": 114})
+        m2 = dm.read(make_model(root, "m2", robot={"preprocess": {"mode": "tile2x1", "overlap": 0.15}}))
+        self.assertEqual(m2["preprocess"], {"mode": "tile2x1", "overlap": 0.15})
+        with self.assertRaises(ValueError):
+            dm.read(make_model(root, "bad", robot={"preprocess": {"mode": "bogus"}}))
+
+    def test_letterbox_and_tile2x1_mask_roundtrip(self):
+        import live
+        img = np.full((100, 200, 3), 70, np.uint8)
+        padded, (px, py, w, h) = live.letterbox_image(img, pad_value=114)
+        self.assertEqual((padded.shape, px, py, w, h), ((200, 200, 3), 0, 50, 200, 100))
+        self.assertEqual(int(padded[0, 0, 0]), 114)
+        boxes = live.tile2x1_boxes(200, 100, overlap=0.20)
+        self.assertEqual(len(boxes), 2)
+        m_left = np.zeros((100, 120), bool); m_left[30:60, 60:120] = True
+        m_right = np.zeros((100, 120), bool); m_right[30:60, 0:60] = True
+        merged = live.merge_tile_masks([(boxes[0], [{"mask": m_left, "score": 0.8}]),
+                                        (boxes[1], [{"mask": m_right, "score": 0.7}])], 100, 200)
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(int(merged[0]["mask"].sum()), 2400)
+
+
 if __name__ == "__main__":
     unittest.main()

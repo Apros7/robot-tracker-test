@@ -36,6 +36,33 @@ CLASSES = {
 }
 DEFAULT_CONFIDENCE = {True: 0.24, False: 0.40}   # seg / box models, as live.py's --detector seg / rfdetr
 SKIP_SUFFIXES = (".partial", ".tmp")
+PREPROCESS_MODES = ("stretch", "letterbox", "tile2x1")
+DEFAULT_PAD = 114
+DEFAULT_OVERLAP = 0.12
+
+
+def normalize_preprocess(cfg) -> dict:
+    """Validate and normalize robot.json preprocess block (stretch | letterbox | tile2x1)."""
+    if cfg is None or cfg == "":
+        return {"mode": "stretch"}
+    if isinstance(cfg, str):
+        cfg = {"mode": cfg}
+    if not isinstance(cfg, dict):
+        raise ValueError(f"preprocess must be a dict, got {type(cfg).__name__}")
+    mode = str(cfg.get("mode") or "stretch").lower()
+    if mode not in PREPROCESS_MODES:
+        raise ValueError(f"unknown preprocess mode {mode!r}")
+    if mode == "stretch":
+        return {"mode": "stretch"}
+    if mode == "letterbox":
+        pad = int(cfg.get("pad_value", DEFAULT_PAD))
+        if not 0 <= pad <= 255:
+            raise ValueError("preprocess pad_value must be 0-255")
+        return {"mode": "letterbox", "pad_value": pad}
+    overlap = float(cfg.get("overlap", DEFAULT_OVERLAP))
+    if not 0.0 <= overlap <= 0.4:
+        raise ValueError("preprocess overlap must be 0.0-0.4")
+    return {"mode": "tile2x1", "overlap": round(overlap, 4)}
 
 
 def read(folder: Path) -> dict:
@@ -66,6 +93,7 @@ def read(folder: Path) -> dict:
         "seg": seg, "classes": classes or ["object"], "resolution": resolution, "rotate": rotate,
         "confidence": float(robot.get("confidence", DEFAULT_CONFIDENCE[seg])),
         "sam": bool(robot.get("sam", True)) and not seg,
+        "preprocess": normalize_preprocess(robot.get("preprocess")),
         "modified": (folder / "weights.pth").stat().st_mtime,
     }
 

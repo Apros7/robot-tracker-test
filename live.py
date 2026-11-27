@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import threading
 import time
@@ -619,14 +620,170 @@ def unrotate_points(pts: np.ndarray, rotate: int, width: int, height: int) -> np
 TURNS = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
 
 
+def letterbox_image(rgb: np.ndarray, pad_value: int = 114) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+    """Pad an (H, W, 3) RGB image symmetrically to square; returns (padded, (pad_x, pad_y, w, h))."""
+    h, w = rgb.shape[:2]
+    side = max(w, h)
+    px, py = (side - w) // 2, (side - h) // 2
+    if w == h:
+        return rgb, (0, 0, w, h)
+    out = np.full((side, side, 3), pad_value, dtype=np.uint8)
+    out[py:py + h, px:px + w] = rgb
+    return out, (px, py, w, h)
+
+
+def tile2x1_boxes(w: int, h: int, overlap: float = 0.12) -> list[tuple[int, int, int, int]]:
+    """Two overlapping horizontal tiles (x0, y0, x1, y1) for wide crops; single box if not wide."""
+    if w <= int(round(h * 1.2)):
+        return [(0, 0, w, h)]
+    tw = min(w, max(1, int(math.ceil(w * (1.0 + overlap) / 2.0))))
+    return [(0, 0, tw, h), (w - tw, 0, w, h)]
+
+
+def merge_tile_masks(
+    tile_preds: list[tuple[tuple[int, int, int, int], list[dict]]],
+    h: int,
+    w: int,
+    overlap_merge: float = 0.25,
+    contain_suppress: float = 0.75,
+) -> list[dict]:
+    """Project tile masks back to (h, w), merge cross-tile masks on the same piece, suppress duplicates."""
+    items = []
+    for t_idx, ((x0, y0, x1, y1), preds) in enumerate(tile_preds):
+        th, tw = y1 - y0, x1 - x0
+        for p in preds:
+            m_tile = np.asarray(p["mask"], dtype=bool)
+            if m_tile.shape != (th, tw) or not m_tile.any():
+                continue
+            full = np.zeros((h, w), dtype=bool)
+            full[y0:y1, x0:x1] = m_tile
+            items.append({"mask": full, "score": float(p["score"]), "class_id": int(p.get("class_id", 0)), "tiles": {t_idx}})
+    if len(items) <= 1:
+        return [{"mask": it["mask"], "score": it["score"], "class_id": it["class_id"]} for it in items]
+
+    boxes = [b for b, _ in tile_preds]
+    ox0, ox1 = (boxes[1][0], boxes[0][2]) if len(boxes) == 2 else (0, 0)
+    items.sort(key=lambda it: -it["score"])
+
+    merged = True
+    while merged:
+        merged = False
+        for i in range(len(items)):
+            for j in range(i + 1, len(items)):
+                a, b = items[i], items[j]
+                if a["class_id"] != b["class_id"] or not a["tiles"].isdisjoint(b["tiles"]):
+                    continue
+                inter = int(np.logical_and(a["mask"], b["mask"]).sum())
+                if inter == 0:
+                    if ox0 == ox1 and 0 < ox0 < w:
+                        touch = (a["mask"][:, ox0 - 1] & b["mask"][:, ox0]).any() or (b["mask"][:, ox0 - 1] & a["mask"][:, ox0]).any()
+                        if not touch:
+                            continue
+                    else:
+                        continue
+                else:
+                    area_min = max(1, min(int(a["mask"].sum()), int(b["mask"].sum())))
+                    ratio = inter / area_min
+                    band_iou = 0.0
+                    if ox1 > ox0:
+                        ba, bb = a["mask"][:, ox0:ox1], b["mask"][:, ox0:ox1]
+                        bu = int(np.logical_or(ba, bb).sum())
+                        if bu > 0:
+                            band_iou = int(np.logical_and(ba, bb).sum()) / bu
+                    if ratio < overlap_merge and band_iou < overlap_merge:
+                        continue
+                a["mask"] = np.logical_or(a["mask"], b["mask"])
+                a["score"] = max(a["score"], b["score"])
+                a["tiles"] |= b["tiles"]
+                del items[j]
+                merged = True
+                break
+            if merged:
+                break
+
+    items.sort(key=lambda it: -it["score"])
+    kept = []
+    for it in items:
+        area = int(it["mask"].sum())
+        if area == 0:
+            continue
+        if any(k["class_id"] == it["class_id"] and int(np.logical_and(it["mask"], k["mask"]).sum()) / area >= contain_suppress for k in kept):
+            continue
+        kept.append(it)
+    return [{"mask": it["mask"], "score": it["score"], "class_id": it["class_id"]} for it in kept]
+
+
+def run_rfdetr_preprocessed(net, rgb: np.ndarray, confidence: float, seg: bool, preprocess: dict | None) -> list[dict]:
+    """Run RF-DETR with the shared robot.json preprocess contract (stretch | letterbox | tile2x1).
+    Returns [{"xyxy": (x1,y1,x2,y2), "score": float, "class_id": int, "mask": bool array | None}] in rgb pixels."""
+    cfg = preprocess or {"mode": "stretch"}
+    mode = cfg.get("mode", "stretch")
+    h, w = rgb.shape[:2]
+
+    def unpack(det):
+        ids = det.class_id if det.class_id is not None else [0] * len(det)
+        masks = det.mask if seg and det.mask is not None else [None] * len(det)
+        return [{"xyxy": tuple(box), "score": float(conf), "class_id": int(c), "mask": m}
+                for box, conf, c, m in zip(det.xyxy.astype(float).tolist(), det.confidence, ids, masks)]
+
+    if mode == "letterbox":
+        padded, (px, py, rw, rh) = letterbox_image(rgb, int(cfg.get("pad_value", 114)))
+        out = []
+        for p in unpack(net.predict(padded, threshold=confidence)):
+            x1, y1, x2, y2 = p["xyxy"]
+            x1, x2 = max(0.0, min(float(rw), x1 - px)), max(0.0, min(float(rw), x2 - px))
+            y1, y2 = max(0.0, min(float(rh), y1 - py)), max(0.0, min(float(rh), y2 - py))
+            mask = None
+            if p["mask"] is not None:
+                mask = np.asarray(p["mask"][py:py + rh, px:px + rw], dtype=bool)
+                if not mask.any():
+                    continue
+            elif x2 <= x1 or y2 <= y1:
+                continue
+            out.append({"xyxy": (x1, y1, x2, y2), "score": p["score"], "class_id": p["class_id"], "mask": mask})
+        return out
+
+    if mode == "tile2x1":
+        boxes = tile2x1_boxes(w, h, float(cfg.get("overlap", 0.12)))
+        if len(boxes) == 1:
+            return unpack(net.predict(rgb, threshold=confidence))
+        tiles = [rgb[y0:y1, x0:x1].copy() for x0, y0, x1, y1 in boxes]
+        dets = net.predict(tiles, threshold=confidence)
+        if not isinstance(dets, list):
+            dets = [dets]
+        if seg:
+            tile_preds = [(box, [{"mask": p["mask"], "score": p["score"], "class_id": p["class_id"]}
+                                 for p in unpack(det) if p["mask"] is not None])
+                          for box, det in zip(boxes, dets)]
+            out = []
+            for m in merge_tile_masks(tile_preds, h, w):
+                ys, xs = np.where(m["mask"])
+                if len(xs) == 0:
+                    continue
+                out.append({"xyxy": (float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())),
+                            "score": m["score"], "class_id": m["class_id"], "mask": m["mask"]})
+            return out
+        out = []
+        for (x0, y0, _, _), det in zip(boxes, dets):
+            for p in unpack(det):
+                x1, y1, x2, y2 = p["xyxy"]
+                out.append({"xyxy": (x1 + x0, y1 + y0, x2 + x0, y2 + y0),
+                            "score": p["score"], "class_id": p["class_id"], "mask": None})
+        return out
+
+    return unpack(net.predict(rgb, threshold=confidence))
+
+
 def load_model(model: dict, sam: bool | None = None):
     """Any RF-DETR model from the model folder (detector_models.read dict); predict(BGR crop, confidence)
     -> detections in crop pixels. Seg models give "polygon" from their own masks; box models get SAM2's
     outline when model["sam"] (or `sam`, if given) is set, else polygon None. The crop is turned
-    model["rotate"] degrees clockwise for the model and boxes and outlines are turned back."""
+    model["rotate"] degrees clockwise and preprocessed per model["preprocess"] (robot.json), then boxes
+    and outlines are turned back."""
     import rfdetr  # slow import (torch)
 
     names, rotate, seg = model["classes"], model["rotate"], model["seg"]
+    preprocess = model.get("preprocess") or {"mode": "stretch"}
     kwargs = {"pretrain_weights": str(Path(model["path"]) / "weights.pth"), "num_classes": len(names)}
     if model["resolution"]:
         kwargs["resolution"] = model["resolution"]
@@ -637,11 +794,12 @@ def load_model(model: dict, sam: bool | None = None):
     def predict(frame: np.ndarray, confidence: float) -> list[dict]:
         height, width = frame.shape[:2]
         turned = cv2.rotate(frame, TURNS[rotate]) if rotate else frame
-        det = net.predict(turned[:, :, ::-1].copy(), threshold=confidence)  # model wants RGB
-        ids = det.class_id if det.class_id is not None else [0] * len(det)
-        masks = det.mask if seg and det.mask is not None else [None] * len(det)
+        rgb = turned[:, :, ::-1].copy()  # model wants RGB
+        raw = run_rfdetr_preprocessed(net, rgb, confidence, seg, preprocess)
         preds = []
-        for (x1, y1, x2, y2), conf, c, mask in zip(det.xyxy.astype(float).tolist(), det.confidence, ids, masks):
+        for item in raw:
+            x1, y1, x2, y2 = item["xyxy"]
+            conf, c, mask = item["score"], item["class_id"], item["mask"]
             poly = None if mask is None else mask_outline(mask)
             if poly is not None:
                 poly = unrotate_points(poly, rotate, width, height)
