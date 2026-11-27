@@ -90,10 +90,10 @@ HOVER_MM = 50.0           # wait this far above the belt surface (operator 2026-
 PRECLOSE = 0.3            # gripper pre-close while waiting (0..1, stepper rounds to 10 %), None = stay open
 JOG_CLOSE = 0.9           # gripper this closed while jogging, so the fingertips show the height
 DESCEND_FEED = 900.0      # come down HOVER_MM at about this F, moving with the belt (operator 2026-11-16; was 160 mm/s)
-DESCEND_S = 0.17          # ... which takes this long: ESTIMATE for 50 mm, from 80 mm down at F900 Oked after 0.208 s
-                          #   (2026-11-17; the robot Oks a G01 when it's done), taken as acceleration-limited
-                          #   (t ~ sqrt(distance): 0.164 s); measure it. Was HOVER_MM / DESCEND_FEED = 0.09, so x_down was aimed for
-                          #   0.09 s and the fingers landed ~0.12 s x belt speed (~10 mm) behind the midpoint
+DESCEND_S = 0.18          # ... which takes this long: measured 2026-11-27, 50 mm down at F900 with 30 mm of X (belt
+                          #   following) sent -> Ok in 0.179 s, 5 of 5 (0.166 s straight down); at Z -730 -> -780, gripper
+                          #   closed, 12 mm above the belt. Was HOVER_MM / DESCEND_FEED = 0.09 until 2026-11-17, so the
+                          #   fingers landed ~0.12 s x belt speed behind the midpoint
 CLOSE_EXTRA_S = 0.15      # keep following this much longer than the close time (operator 2026-11-17: follow the
                           #   object 0.15 s after the pneumatic CLOSE_S 0.1, to be sure it's closed; was 0;
                           #   0.3 for the servo gripper)
@@ -123,8 +123,8 @@ WALL_INSET_MM = 0.0       # the walls' inner faces are this far inside the belt 
 WALL_OVER_MM = 21.0       # fingertips cross over the walls this far above their top (15 until 2026-11-16: held
                           #   metal hit the wall). 21 is the most that keeps the drop spot Y 200 in WORKSPACE
 WALL_SIDE_MM = 7.0        # below that, the gripper's outline stays this far from the walls' faces
-TOOL_ACROSS_MM = gripper_spec.TOOL_ACROSS_MM   # gripper centre to the outside of a fingertip, fully open (43)
-TOOL_ALONG_MM = gripper_spec.TOOL_ALONG_MM     # half the tool width the other way round (9)
+TOOL_ACROSS_MM = gripper_spec.TOOL_ACROSS_MM   # gripper centre to the outside of a fingertip, fully open (39.5)
+TOOL_ALONG_MM = gripper_spec.TOOL_ALONG_MM     # half the tool width the other way round (8)
 EDGE_SHIFT_MAX_MM = 18.0  # an object nearer a wall is gripped this much off its midpoint at most (fully open), else skipped:
                           #   operator chose 18 (2026-11-10): try and see; 61 mm between the open claw tips (measured) / 2 = 30.5
 DROP_EARLY_S = 0.1        # open this long before the estimated arrival at the drop spot, so the moving gripper
