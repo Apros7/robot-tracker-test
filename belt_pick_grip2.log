@@ -1,0 +1,15 @@
+Which attachment is mounted?
+  1  Suction cup (vacuum pump + valve)
+  2  Stepper gripper (worm drive, CNC shield)
+  3  Servo gripper v2 (2x ST3215, Bus Servo Adapter)
+  4  No attachment (robot only)
+Number: -> Servo gripper v2 (2x ST3215, Bus Servo Adapter)
+
+Ports found:
+  /dev/ttyUSB0 - USB Serial
+  /dev/ttyACM1 - USB Single Serial
+  /dev/ttyACM0 - ttyACM0
+Checking /dev/ttyUSB0 ...
+Checking /dev/ttyACM0 ...
+  -> conveyor (gripper Arduino, gripper not used)
+Robot not found. Plugged in? Delta X Software closed?

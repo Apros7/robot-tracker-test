@@ -1,0 +1,13 @@
+run /home/easysort/robot-tracker-test/grip_runs/live_2026-11-13_18-05-54
+log /home/easysort/robot-tracker-test/grip_runs/latest/belt_pick.log (not there yet)
+http://0.0.0.0:8775
+Traceback (most recent call last):
+  File "/home/easysort/robot-tracker-test/pick_review.py", line 299, in <module>
+    main()
+  File "/home/easysort/robot-tracker-test/pick_review.py", line 295, in main
+    ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(run, log_file)).serve_forever()
+  File "/usr/lib/python3.10/socketserver.py", line 232, in serve_forever
+    ready = selector.select(poll_interval)
+  File "/usr/lib/python3.10/selectors.py", line 416, in select
+    fd_event_list = self._selector.poll(timeout)
+KeyboardInterrupt

@@ -1,0 +1,80 @@
+Which attachment is mounted?
+  1  Suction cup (vacuum pump + valve)
+  2  Stepper gripper (worm drive, CNC shield)
+  3  Servo gripper v2 (2x ST3215, Bus Servo Adapter)
+  4  No attachment (robot only)
+  5  Pneumatic gripper (valve on the Jetson's pin 29)
+Number: [answered attachment: 5]
+5
+-> Pneumatic gripper (valve on the Jetson's pin 29)
+
+Ports found:
+  /dev/ttyUSB0 - USB Serial
+Checking /dev/ttyUSB0 ...
+  -> robot
+  ! conveyor Arduino not found - running without conveyor
+G28: homing every axis, W included
+  gripper to W 0 (robot W -70, perpendicular to the belt)
+Homing
+Start: attachment test, homing, W to neutral
+  gripper close takes 0.10 s (CLOSE_S, not measured)
+Have the gripper fingers been swapped since the last run? [y/N] [answered fingers: n]
+n
+  using the saved heights
+Are the side walls on the belt? [Y/n] [answered walls: n]
+n
+  no walls: straight moves, throwing out at the grip X
+Start check against the calibration from 2026-11-26 16:50:00:
+  outer edge X0.0 Y87.0 Z-787.0, tips 5 mm above the belt
+  inner edge X0.0 Y-133.0 Z-787.0, tips 5 mm above the belt
+  belt middle X0.0 Y-23.0 Z-787.0, tips 5 mm above the belt
+  if that was off, Ctrl-C and rerun python3 robot_calibration.py (or fix WALL_* in belt_pick.py)
+Conveyor speed 0-100 % (Enter = off): [answered belt: 0]
+0
+-> conveyor 0 %
+
+  (no conveyor Arduino)
+Waiting for cutlery. Ctrl-C stops.
+id 1: y 91 mm, grip 21 mm wide, conf 0.95 over 3 detections, angle 10 -> W10, belt 194 mm/s, pick line in 2.62 s
+  to hover over belt x 762: estimated 0.13 s, took 0.11 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 796 -> 845
+  to drop-off X0 Y200 Z-742 took 0.36 s, opening 0.28 s after the start
+id 2: y 113 mm, grip 9 mm wide, conf 0.89 over 3 detections, angle -50 -> W-50, belt 68 mm/s, pick line in 10.18 s
+  to hover over belt x 764: estimated 0.10 s, took 0.04 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 788 -> 824
+  to drop-off X0 Y200 Z-742 took 0.38 s, opening 0.31 s after the start
+  16:52:26 not picking: id 3: waiting for its grip point
+id 3: y 99 mm, grip 11 mm wide, conf 0.88 over 10 detections, angle 80 -> W80, belt 136 mm/s, pick line in 3.90 s
+  to hover over belt x 763: estimated 0.12 s, took 0.08 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 790 -> 829
+  to drop-off X0 Y200 Z-742 took 0.36 s, opening 0.29 s after the start
+id 4: y 173 mm, grip 8 mm wide, conf 0.80 over 3 detections, angle 0 -> W0, belt 135 mm/s, pick line in 4.11 s
+  to hover over belt x 790: estimated 0.19 s, took 0.19 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 819 -> 860
+  to drop-off X0 Y200 Z-742 took 0.44 s, opening 0.39 s after the start
+id 6: y 131 mm, grip 15 mm wide, conf 0.96 over 3 detections, angle 0 -> W0, belt 207 mm/s, pick line in 2.34 s
+  to hover over belt x 769: estimated 0.13 s, took 0.11 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 804 -> 855
+  to drop-off X0 Y200 Z-742 took 0.40 s, opening 0.33 s after the start
+id 7: y 103 mm, grip 7 mm wide, conf 0.95 over 3 detections, angle 90 -> W90, belt 192 mm/s, pick line in 2.99 s
+  to hover over belt x 763: estimated 0.11 s, took 0.07 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 795 -> 842
+  to drop-off X0 Y200 Z-742 took 0.37 s, opening 0.30 s after the start
+id 8: y 113 mm, grip 8 mm wide, conf 0.93 over 3 detections, angle -80 -> W-80, belt 200 mm/s, pick line in 3.02 s
+  to hover over belt x 764: estimated 0.10 s, took 0.21 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 797 -> 844
+  to drop-off X0 Y200 Z-742 took 0.38 s, opening 0.31 s after the start
+id 9: y 136 mm, grip 35 mm wide (fully open), conf 0.96 over 3 detections, angle -60 -> W-60, belt 175 mm/s, pick line in 3.43 s
+  to hover over belt x 771: estimated 0.14 s, took 0.12 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 802 -> 849
+  to drop-off X0 Y200 Z-742 took 0.40 s, opening 0.34 s after the start
+id 10: y 94 mm, grip 16 mm wide, conf 0.95 over 3 detections, angle 30 -> W30, belt 192 mm/s, pick line in 3.13 s
+  to hover over belt x 762: estimated 0.12 s, took 0.10 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 795 -> 844
+  to drop-off X0 Y200 Z-742 took 0.36 s, opening 0.28 s after the start
+id 11: y 149 mm, grip 11 mm wide, conf 0.96 over 3 detections, angle 60 -> W60, belt 196 mm/s, pick line in 3.04 s
+  to hover over belt x 776: estimated 0.15 s, took 0.15 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 809 -> 857
+  to drop-off X0 Y200 Z-742 took 0.42 s, opening 0.35 s after the start
+  (no conveyor Arduino)
+Bye.

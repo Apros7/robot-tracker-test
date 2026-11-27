@@ -1,0 +1,5 @@
+pid 60129
+conveyor on /dev/ttyACM0
+conveyor 80 % for 1800 s
+stopping (SIGTERM)
+conveyor 0 %

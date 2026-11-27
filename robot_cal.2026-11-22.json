@@ -1,0 +1,71 @@
+{
+  "made": "2026-11-22 20:12:03",
+  "camera_cal_id": "331fefdd64",
+  "line_mm": 810.1,
+  "y_edges": [
+    140.0,
+    -80.0
+  ],
+  "z_profile": [
+    [
+      0.0,
+      -829.0
+    ],
+    [
+      110.5,
+      -829.0
+    ],
+    [
+      221.0,
+      -829.0
+    ]
+  ],
+  "scale": 0.982,
+  "w_sign": 1.0,
+  "w_offset": 0.0,
+  "drop": [
+    0.0,
+    200.0,
+    -760.0
+  ],
+  "touches": [
+    {
+      "name": "outer edge",
+      "robot": [
+        0.0,
+        140.0,
+        -829.0
+      ]
+    },
+    {
+      "name": "inner edge",
+      "robot": [
+        0.0,
+        -80.0,
+        -829.0
+      ]
+    },
+    {
+      "name": "middle",
+      "robot": [
+        0.0,
+        30.0,
+        -829.0
+      ]
+    }
+  ],
+  "report": {
+    "line_mm": 810.1,
+    "touch_x": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "across_scale": 0.9955,
+    "y0_edge": "outer",
+    "middle_y_mm": 110.5,
+    "z_across_mm": 0.0,
+    "crown_mm": 0.0,
+    "note": "2026-11-22 new camera: line_mm from a line on an aluminium sheet (view px 258, 123.1 -> belt x 146.1) 664 mm upstream of the pick line P1 (robot X0 Y140 Z-823, gripper at program W 90); operator also checked X-166 and X+166 against the sheet. Touches, drop, scale, W kept from the 2026-10-24 file (robot_cal.2026-10-24.json). touches and distance typed in chat on 2026-10-24 after G28; outer/inner labels by the order given; drop 0 220 -760 typed; scale 220/224 from a 220-unit X jog the operator measured ~4 mm off (direction assumed long, unconfirmed); w_offset reset to 0 when W_ZERO became -40 (the old -2.74 was relative to the pre-G28 W); 2026-11-16: way shorter fingers fitted, belt touch Z set to -845 (jogged at X0 Y80, gripper closed), was -865; drop moved from Y220 to Y200 (2026-11-16): Y220 out of reach at over_z -755"
+  }
+}

@@ -1,0 +1,4 @@
+pid 28750
+conveyor on /dev/ttyACM0
+conveyor 100 % for 50 s
+conveyor 0 %

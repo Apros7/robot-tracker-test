@@ -1,0 +1,140 @@
+Which attachment is mounted?
+  1  Suction cup (vacuum pump + valve)
+  2  Stepper gripper (worm drive, CNC shield)
+  3  Servo gripper v2 (2x ST3215, Bus Servo Adapter)
+  4  No attachment (robot only)
+Number: -> Servo gripper v2 (2x ST3215, Bus Servo Adapter)
+
+Ports found:
+  /dev/ttyUSB0 - USB Serial
+  /dev/ttyACM1 - USB Single Serial
+  /dev/ttyACM0 - ttyACM0
+Checking /dev/ttyUSB0 ...
+  -> robot
+Checking /dev/ttyACM0 ...
+  -> conveyor (gripper Arduino, gripper not used)
+G28: homing every axis, W included
+  gripper to W 0 (robot W -40, perpendicular to the belt)
+Homing
+Start: attachment test, homing, W to neutral
+  gripper test: half close, open
+  gripper close from pre-close takes 0.46 s
+Have the gripper fingers been swapped since the last run? [y/N]   using the saved heights
+Start check against the calibration from 2026-10-24 17:41:14:
+  over the wall at the outer edge: X0.0 Y140.0 Z-775.0, tips 15 mm above the wall top, right over its inner face
+  over the wall at the inner edge: X0.0 Y-80.0 Z-775.0, tips 15 mm above the wall top, right over its inner face
+  belt middle X0.0 Y30.0 Z-860.0, tips 5 mm above the belt
+  if that was off, Ctrl-C and rerun python3 robot_calibration.py (or fix WALL_* in belt_pick.py)
+Conveyor speed 0-100 % (Enter = off): -> conveyor 65 %
+
+  conveyor 65 %
+Waiting for cutlery. Ctrl-C stops.
+id 2: y 90 mm, grip 9 mm wide, angle -10 -> W-10, belt 136 mm/s, pick line in 4.03 s
+  to hover over belt x 420: estimated 0.24 s, took 0.11 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 449 -> 536
+  to drop-off X0 Y220 Z-775 took 0.82 s, opened there
+  straight on from the drop
+id 3: y 60 mm, grip 37 mm wide (fully open), angle 70 -> W70, belt 114 mm/s, pick line in 0.59 s
+  to hover over belt x 704: estimated 0.80 s, took 0.47 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 733 -> 819
+  to drop-off X0 Y220 Z-775 took 0.81 s, opened there
+id 4: past or outside the reach, skipped
+id 6: y 82 mm, grip 24 mm wide, angle 30 -> W30, belt 115 mm/s, pick line in 5.09 s
+  to hover over belt x 421: estimated 0.26 s, took 0.13 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 451 -> 539
+  to drop-off X0 Y220 Z-775 took 0.81 s, opened there
+id 7: y 132 mm, grip 13 mm wide, angle 30 -> W30, belt 103 mm/s, pick line in 5.66 s
+  to hover over belt x 415: estimated 0.24 s, took 0.11 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 443 -> 527
+  to drop-off X0 Y220 Z-775 took 0.86 s, opened there
+  straight on from the drop
+id 9: y 156 mm, grip 33 mm wide (fully open), angle 80 -> W80, belt 94 mm/s, pick line in 2.84 s
+  to hover over belt x 516: estimated 1.12 s, took 0.65 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 539 -> 610
+  to drop-off X0 Y220 Z-775 took 0.85 s, opened there
+id 10: y 62 mm, grip 19 mm wide, angle -30 -> W-30, belt 64 mm/s, pick line in 9.15 s
+  to hover over belt x 426: estimated 0.31 s, took 0.17 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 455 -> 543
+  to drop-off X0 Y220 Z-775 took 0.79 s, opened there
+id 11: y 123 mm, grip 16 mm wide, angle -70 -> W-70, belt 92 mm/s, pick line in 7.00 s
+  to hover over belt x 416: estimated 0.22 s, took 0.09 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 443 -> 524
+  to drop-off X0 Y220 Z-775 took 0.85 s, opened there
+id 12: y 110 mm, grip 12 mm wide, angle -80 -> W-80, belt 112 mm/s, pick line in 5.19 s
+  to hover over belt x 417: estimated 0.19 s, took 0.21 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 446 -> 536
+  to drop-off X0 Y220 Z-775 took 0.83 s, opened there
+id 13: y 70 mm, grip 15 mm wide, angle 0 -> W0, belt 110 mm/s, pick line in 4.86 s
+  to hover over belt x 424: estimated 0.23 s, took 0.15 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 452 -> 535
+  to drop-off X0 Y220 Z-775 took 0.80 s, opened there
+id 14: y 79 mm, grip 12 mm wide, angle 90 -> W90, belt 112 mm/s, pick line in 5.37 s
+  to hover over belt x 422: estimated 0.27 s, took 0.14 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 451 -> 537
+  to drop-off X0 Y220 Z-775 took 0.80 s, opened there
+id 15: y 108 mm, grip 11 mm wide, angle -60 -> W-60, belt 114 mm/s, pick line in 5.30 s
+  to hover over belt x 417: estimated 0.19 s, took 0.05 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 445 -> 528
+  to drop-off X0 Y220 Z-775 took 0.84 s, opened there
+id 16: y 151 mm, grip 9 mm wide, angle -20 -> W-20, belt 120 mm/s, pick line in 4.32 s
+  to hover over belt x 415: estimated 0.29 s, took 0.15 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 446 -> 538
+  to drop-off X0 Y220 Z-775 took 0.87 s, opened there
+id 17: y 105 mm, grip 9 mm wide, angle 0 -> W0, belt 113 mm/s, pick line in 4.43 s
+  to hover over belt x 418: estimated 0.16 s, took 0.06 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 446 -> 533
+  to drop-off X0 Y220 Z-775 took 0.83 s, opened there
+id 18: y 125 mm, grip 13 mm wide, angle 50 -> W50, belt 113 mm/s, pick line in 5.02 s
+  to hover over belt x 416: estimated 0.22 s, took 0.09 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 444 -> 529
+  to drop-off X0 Y220 Z-775 took 0.85 s, opened there
+  straight on from the drop
+id 19: y 74 mm, grip 39 mm wide (fully open), angle -70 -> W-70, belt 111 mm/s, pick line in 0.55 s
+  to hover over belt x 710: estimated 0.84 s, took 0.49 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 737 -> 821
+  to drop-off X0 Y220 Z-775 took 0.73 s, opened there
+id 20: no grip point (no section fits between the fingers), skipped
+id 21: y 139 mm, grip 23 mm wide, angle 90 -> W90, belt 70 mm/s, pick line in 8.42 s
+  to hover over belt x 415: estimated 0.26 s, took 0.13 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 433 -> 486
+  to drop-off X0 Y220 Z-775 took 0.89 s, opened there
+  straight on from the drop
+id 23: y 90 mm, grip 14 mm wide, angle 60 -> W60, belt 95 mm/s, pick line in 3.62 s
+  to hover over belt x 440: estimated 1.12 s, took 0.65 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 464 -> 535
+  to drop-off X0 Y220 Z-775 took 0.82 s, opened there
+id 27: y 93 mm, grip 10 mm wide, angle -10 -> W-10, belt 103 mm/s, pick line in 5.66 s
+  to hover over belt x 419: estimated 0.23 s, took 0.10 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 447 -> 531
+  to drop-off X0 Y220 Z-775 took 0.82 s, opened there
+  straight on from the drop
+id 31: y 126 mm, grip 8 mm wide, angle 0 -> W0, belt 111 mm/s, pick line in 2.39 s
+  to hover over belt x 531: estimated 1.04 s, took 0.60 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 558 -> 642
+  to drop-off X0 Y220 Z-775 took 0.81 s, opened there
+id 33: y 66 mm, grip 21 mm wide, angle 40 -> W40, belt 107 mm/s, pick line in 5.43 s
+  to hover over belt x 425: estimated 0.30 s, took 0.16 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 452 -> 533
+  to drop-off X0 Y220 Z-775 took 0.80 s, opened there
+  straight on from the drop
+id 35: y 142 mm, grip 25 mm wide, angle -70 -> W-70, belt 106 mm/s, pick line in 1.98 s
+  to hover over belt x 578: estimated 1.03 s, took 0.59 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 604 -> 684
+  to drop-off X0 Y220 Z-775 took 0.83 s, opened there
+  straight on from the drop
+id 34: y 78 mm, grip 13 mm wide, angle 70 -> W70, belt 106 mm/s, pick line in -0.39 s
+  to hover over belt x 827: estimated 1.01 s, took 0.58 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 854 -> 934
+  to drop-off X0 Y220 Z-775 took 0.91 s, opened there
+id 37: past or outside the reach, skipped
+  straight on from the drop
+id 38: y 120 mm, grip 8 mm wide, angle 0 -> W0, belt 109 mm/s, pick line in 2.35 s
+  to hover over belt x 536: estimated 1.02 s, took 0.59 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 563 -> 645
+  to drop-off X0 Y220 Z-775 took 0.81 s, opened there
+id 39: y 130 mm, grip 21 mm wide, angle 30 -> W30, belt 73 mm/s, pick line in 7.48 s
+  to hover over belt x 416: estimated 0.24 s, took 0.11 s
+  started +0.00 s from the midpoint's arrival, closed following belt x 439 -> 511
+  to drop-off X0 Y220 Z-775 took 0.87 s, opened there
+  conveyor 0 %
+Bye.

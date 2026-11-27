@@ -1,0 +1,42 @@
+Which attachment is mounted?
+  1  Suction cup (vacuum pump + valve)
+  2  Stepper gripper (worm drive, CNC shield)
+  3  Servo gripper v2 (2x ST3215, Bus Servo Adapter)
+  4  No attachment (robot only)
+Number: -> Servo gripper v2 (2x ST3215, Bus Servo Adapter)
+
+Ports found:
+  /dev/ttyUSB0 - USB Serial
+  /dev/ttyACM1 - USB Single Serial
+  /dev/ttyACM0 - ttyACM0
+Checking /dev/ttyUSB0 ...
+  -> robot
+Checking /dev/ttyACM0 ...
+  -> conveyor (gripper Arduino, gripper not used)
+G28: homing every axis, W included
+  gripper to W 0 (robot W -40, perpendicular to the belt)
+Homing
+Start: attachment test, homing, W to neutral
+  gripper test: half close, open
+Have the gripper fingers been swapped since the last run? [y/N]   using the saved heights
+Start check against the calibration from 2026-10-24 17:41:14:
+  over the wall at the outer edge: X0.0 Y140.0 Z-775.0, tips 15 mm above the wall top, right over its inner face
+  over the wall at the inner edge: X0.0 Y-80.0 Z-775.0, tips 15 mm above the wall top, right over its inner face
+  belt middle X0.0 Y30.0 Z-860.0, tips 5 mm above the belt
+  if that was off, Ctrl-C and rerun python3 robot_calibration.py (or fix WALL_* in belt_pick.py)
+Conveyor speed 0-100 % (Enter = off): -> conveyor 50 %
+
+  conveyor 50 %
+Waiting for cutlery. Ctrl-C stops.
+id 5: y 54 mm, angle 20 -> W20, belt 94 mm/s, pick line in 6.30 s
+  followed belt x 379 -> 942: took 6.53 s, belt needs 6.50 s
+id 6: y 136 mm, angle -4 -> W-4, belt 82 mm/s, pick line in 6.89 s
+  followed belt x 365 -> 956: took 6.31 s, belt needs 6.28 s
+id 7: y 92 mm, angle - -> W0, belt 91 mm/s, pick line in 6.47 s
+  followed belt x 369 -> 952: took 6.41 s, belt needs 6.39 s
+id 8: y 98 mm, angle 7 -> W7, belt 86 mm/s, pick line in 6.83 s
+  followed belt x 368 -> 953: took 6.70 s, belt needs 6.67 s
+id 9: y 92 mm, angle 56 -> W56, belt 86 mm/s, pick line in 1.67 s
+  followed belt x 562 -> 952: took 4.53 s, belt needs 4.51 s
+  conveyor 0 %
+Bye.

@@ -1,0 +1,921 @@
+<!doctype html>
+<!-- Touchscreen front page (kiosk.py opens it as a file; live.py on 127.0.0.1:8770 gives the image and /stats).
+     Front page, for the people at the line: status, the camera (tap: camera only / with the prediction
+     panel), today's and this run's numbers (statsUpdate from kiosk.py: line_stats.LineStats), belt and
+     detector figures (live.py /stats), recent activity, and the action bar: Robot controls, Start sorting
+     (asks fingers swapped? and the belt speed, then runs belt_pick.py through robot_panel) and STOP
+     (Ctrl-C to belt_pick.py / belt_follow.py via robot_stop.py; always on top, also over the controls).
+     Robot controls (a sheet over the page): gripper Open / Close, Home (asks first), X/Y and Z jog,
+     Turn off (asks first; robot_panel powers the Jetson off) and Admin (code ADMIN_CODE).
+     Admin mode adds: Record / Stop (training pictures, live.py /record), Upload to Roboflow (kiosk.py runs
+     roboflow_upload.py), the detector model (kiosk.py "models" messages), Wi-Fi (kiosk.py "wifi" messages:
+     network list, joining with an on-screen keyboard for the password) and Exit admin. The page always
+     starts in production mode. Customers see this screen: no terminal output on it. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Easysort</title>
+<style>
+  /* Easysort brand (easysort.org simple-home.css): white, ink #0e1a14, one green, mint surfaces,
+     Nunito Sans Book/Bold/Black, pill buttons. Fonts and logo are local (fonts/, brand/). */
+  @font-face { font-family: "Nunito Sans"; src: url("fonts/NunitoSans-Book.ttf"); font-weight: 400; }
+  @font-face { font-family: "Nunito Sans"; src: url("fonts/NunitoSans-Bold.ttf"); font-weight: 700; }
+  @font-face { font-family: "Nunito Sans"; src: url("fonts/NunitoSans-Black.ttf"); font-weight: 900; }
+  :root {
+    --ink: #0e1a14; --ink-soft: #24332b; --muted: #56645c; --faint: #8a968f;
+    --green: #178b49; --green-dark: #0f6d39; --mint: #eaf5ee; --mint-deep: #d6ecdf;
+    --line: #e2e8e4; --surface: #f5f8f6; --white: #fff;
+    --red: #d92d20; --red-dark: #b42318; --red-soft: #fdecea; --amber: #b54708; --amber-soft: #fef4e6;
+    --radius: 22px; --bar: 184px;
+  }
+  /* Dark mode (Controls > System > Dark mode, remembered in localStorage "theme"): the same brand
+     inverted: green-black page, light text, the site's bright green (#3ddc84) for accents. */
+  :root[data-theme="dark"] {
+    --ink: #eef3f0; --ink-soft: #cfd9d3; --muted: #93a29a; --faint: #66756d;
+    --green: #2fb36b; --green-dark: #3ddc84; --mint: #143222; --mint-deep: #1d4530;
+    --line: #22312a; --surface: #131f19; --white: #0b140f;
+    --red-soft: #3a1512; --red-dark: #ff8a80; --amber: #f5b14c; --amber-soft: #33240f;
+  }
+  :root[data-theme="dark"] .logo { filter: invert(1); }
+  :root[data-theme="dark"] .act.menu, :root[data-theme="dark"] .btn, :root[data-theme="dark"] .big, :root[data-theme="dark"] .iconbtn { border-color: #33443b; }
+  :root[data-theme="dark"] .btn.danger { border-color: #5a2520; }
+  :root[data-theme="dark"] .dialog { background: rgba(0, 0, 0, .6); }
+  :root[data-theme="dark"] .box { background: #101a14; box-shadow: none; border: 1px solid var(--line); }
+  :root[data-theme="dark"] .offline { background: var(--surface); }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--white); overflow: hidden; }
+  body { font-family: "Nunito Sans", "Ubuntu", sans-serif; color: var(--ink); user-select: none; -webkit-user-select: none;
+    cursor: none; -webkit-font-smoothing: antialiased; font-variant-numeric: tabular-nums; }
+  button { font: inherit; color: inherit; touch-action: manipulation; cursor: none; }
+  svg.i { width: 1em; height: 1em; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+  [hidden] { display: none !important; }
+  ::-webkit-scrollbar { display: none; }
+  .eyebrow { color: var(--green); font-size: 21px; font-weight: 900; letter-spacing: .14em; text-transform: uppercase; }
+
+  /* ---------- front page ---------- */
+  .page { position: absolute; inset: 0 0 var(--bar) 0; display: flex; flex-direction: column; gap: 28px; padding: 0 48px 24px; }
+  .topbar { height: 128px; flex: none; display: flex; align-items: center; justify-content: space-between; }
+  .logo { height: 46px; width: auto; }
+  .topright { display: flex; align-items: center; gap: 28px; }
+  .status { display: flex; align-items: center; gap: 12px; height: 56px; padding: 0 24px; border-radius: 999px; background: var(--surface);
+    font-size: 25px; font-weight: 700; color: var(--ink-soft); }
+  .status .dot { width: 12px; height: 12px; border-radius: 50%; background: var(--faint); }
+  .status.ok { background: var(--mint); color: var(--green-dark); } .status.ok .dot { background: var(--green); }
+  .status.warn { background: var(--amber-soft); color: var(--amber); } .status.warn .dot { background: #f79009; }
+  .status.bad { background: var(--red-soft); color: var(--red-dark); } .status.bad .dot { background: var(--red); }
+  .clock { font-size: 25px; font-weight: 700; color: var(--muted); }
+
+  .banner { flex: none; display: flex; align-items: center; gap: 16px; padding: 20px 26px; border-radius: 18px; font-size: 25px; font-weight: 700; line-height: 1.3;
+    background: var(--amber-soft); color: var(--amber); }
+  .banner svg.i { font-size: 30px; }
+  .banner.bad { background: var(--red-soft); color: var(--red-dark); }
+
+  .camera { position: relative; flex: none; margin-top: -8px; border-radius: var(--radius); overflow: hidden; background: #0b0f0d; aspect-ratio: 640 / 400; }
+  .camera.full { aspect-ratio: 1280 / 400; }
+  .camera img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
+  .camera .rec { position: absolute; left: 20px; top: 20px; display: flex; align-items: center; gap: 10px; padding: 8px 16px; border-radius: 999px;
+    background: #fff; color: var(--red); font-size: 21px; font-weight: 900; }
+  .camera .rec::before { content: ""; width: 12px; height: 12px; border-radius: 50%; background: var(--red); }
+  .offline { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+    background: var(--surface); color: var(--ink); font-size: 32px; font-weight: 900; }
+  .offline small { font-size: 23px; font-weight: 400; color: var(--muted); }
+
+  .head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: -10px; }
+  .head .muted { font-size: 22px; color: var(--muted); }
+  .figures { flex: none; display: grid; grid-template-columns: repeat(3, 1fr); }
+  .fig { display: flex; flex-direction: column; gap: 4px; padding: 6px 0 6px 32px; border-left: 1px solid var(--line); }
+  .fig:first-child { padding-left: 0; border-left: 0; }
+  .fig strong { font-size: 104px; font-weight: 900; letter-spacing: -0.035em; line-height: 1; }
+  .fig strong small { font-size: 34px; letter-spacing: 0; color: var(--muted); margin-left: 4px; }
+  .fig span { font-size: 25px; font-weight: 700; color: var(--ink-soft); margin-top: 8px; }
+  .fig em { font-style: normal; font-size: 21px; color: var(--muted); }
+  .fig em b { color: var(--ink); }
+  .meta { flex: none; margin: 0; padding: 22px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
+    font-size: 23px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px 28px; }
+  .meta b { color: var(--ink); font-weight: 900; margin-left: 6px; }
+  .meta b small { font-size: 18px; color: var(--muted); font-weight: 700; margin-left: 3px; }
+  .activity { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; gap: 10px; }
+  .activity ul { list-style: none; margin: 0; padding: 0; overflow: hidden; }
+  .activity li { display: flex; align-items: center; gap: 18px; padding: 13px 0; font-size: 24px; color: var(--ink-soft); }
+  .activity li + li { border-top: 1px solid var(--line); }
+  .activity li time { color: var(--faint); width: 92px; flex: none; font-size: 22px; }
+  .activity li .k { width: 10px; height: 10px; border-radius: 50%; flex: none; background: var(--faint); }
+  .activity li.pick .k { background: var(--green); } .activity li.skip .k { background: #f79009; }
+  .activity li.stop .k, .activity li.alarm .k { background: var(--red); } .activity li.start .k { background: var(--ink); }
+  .activity .empty { font-size: 23px; color: var(--faint); padding: 10px 0; }
+
+  /* ---------- action bar (always on top, STOP always reachable) ---------- */
+  .actions { position: fixed; left: 0; right: 0; bottom: 0; height: var(--bar); z-index: 20; display: grid; grid-template-columns: 230px 1fr 300px; gap: 16px;
+    padding: 24px 48px 40px; background: var(--white); border-top: 1px solid var(--line); }
+  .act { border-radius: 999px; border: 1px solid transparent; display: flex; align-items: center; justify-content: center; gap: 14px;
+    font-size: 30px; font-weight: 900; }
+  .act svg.i { font-size: 34px; }
+  .act:active { transform: translateY(1px); filter: brightness(.95); }
+  .act.menu { background: var(--white); border-color: rgba(14, 26, 20, .16); color: var(--ink); }
+  .act.menu.on { background: var(--surface); border-color: var(--ink); }
+  .act.start { background: var(--green); color: #fff; box-shadow: 0 8px 22px rgba(23, 139, 73, .24); font-size: 34px; }
+  .act.start:disabled { background: var(--mint); color: var(--green-dark); box-shadow: none; filter: none; transform: none; }
+  .act.stop { background: var(--red); color: #fff; font-size: 40px; letter-spacing: .06em; box-shadow: 0 8px 22px rgba(217, 45, 32, .25); }
+  .act.stop:active { background: var(--red-dark); }
+
+  /* ---------- robot controls sheet ---------- */
+  .sheet { position: fixed; inset: 0 0 var(--bar) 0; z-index: 10; background: var(--white); overflow-y: auto; overflow-x: hidden; padding: 0 48px 32px;
+    display: flex; flex-direction: column; gap: 20px; }
+  .sheet-head { height: 128px; flex: none; display: flex; align-items: center; justify-content: space-between; }
+  .sheet-head h1 { margin: 0; font-size: 40px; font-weight: 900; letter-spacing: -0.02em; }
+  .modechip { font-size: 19px; font-weight: 900; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); background: var(--surface);
+    border-radius: 999px; padding: 8px 16px; margin-left: 18px; }
+  .modechip.admin { color: var(--amber); background: var(--amber-soft); }
+  .iconbtn { width: 84px; height: 84px; border-radius: 50%; border: 1px solid rgba(14, 26, 20, .16); background: var(--white); display: grid; place-items: center; font-size: 36px; }
+  .card { background: var(--surface); border-radius: var(--radius); padding: 30px; display: flex; flex-direction: column; gap: 22px; }
+  .card h2 { margin: 0; color: var(--green); font-size: 20px; font-weight: 900; letter-spacing: .14em; text-transform: uppercase; }
+  .jog { display: flex; gap: 28px; align-items: center; justify-content: center; }
+  .pad { display: grid; grid-template-columns: repeat(3, 136px); grid-template-rows: repeat(3, 136px); gap: 12px; }
+  .zcol { display: grid; grid-template-rows: 136px 136px 136px; gap: 12px; width: 136px; }
+  .gripcol { display: grid; grid-template-rows: 136px 136px; gap: 12px; width: 136px; align-content: center; }
+  .key { border: 1px solid var(--line); border-radius: 22px; background: var(--white); display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 4px; padding: 0; font-size: 40px; color: var(--ink); }
+  .key small { font-size: 19px; color: var(--muted); font-weight: 700; }
+  .key.txt { font-size: 23px; font-weight: 900; }
+  .key.txt svg.i { font-size: 44px; }
+  .key:active { background: var(--mint); }
+  .key.home { background: var(--mint); border-color: var(--mint-deep); color: var(--green-dark); }
+  .key.home svg.i { font-size: 60px; }
+  .zlabel { display: flex; align-items: center; justify-content: center; font-size: 44px; font-weight: 900; color: var(--faint); }
+  .dim .key, .key:disabled { opacity: .35; }
+  .readout { padding: 20px 24px; border-radius: 16px; background: var(--white); }
+  #pos { font-size: 27px; font-weight: 700; }
+  #panelMsg { font-size: 23px; color: var(--amber); font-weight: 700; }
+  #panelMsg:empty, .note:empty { display: none; }
+  .btnrow { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .btn { height: 112px; border-radius: 999px; border: 1px solid rgba(14, 26, 20, .16); background: var(--white); display: flex; align-items: center; justify-content: center;
+    gap: 12px; font-size: 28px; font-weight: 900; padding: 0 24px; }
+  .btn svg.i { font-size: 32px; }
+  .btn:active { transform: translateY(1px); background: var(--surface); }
+  .btn:disabled { opacity: .45; }
+  .btn.danger { color: var(--red-dark); border-color: #f4c7c3; }
+  .btn.rec { background: var(--red); border-color: var(--red); color: #fff; }
+  .btn.wide { grid-column: span 2; }
+  .note { font-size: 22px; color: var(--muted); line-height: 1.4; }
+  .modelrow { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 22px 26px; border-radius: 18px; border: 1px solid var(--line);
+    background: var(--white); text-align: left; }
+  .modelrow b { display: block; font-size: 25px; font-weight: 900; word-break: break-all; }
+  .modelrow span { font-size: 20px; color: var(--muted); }
+  .modelrow svg.i { font-size: 32px; color: var(--faint); }
+
+  /* ---------- dialogs (below the action bar, so STOP stays reachable) ---------- */
+  .dialog { position: fixed; inset: 0 0 var(--bar) 0; z-index: 15; background: rgba(14, 26, 20, .38); display: flex; align-items: center; justify-content: center; }
+  .box { width: 900px; padding: 52px; border-radius: 28px; background: var(--white); box-shadow: 0 2px 4px rgba(14, 26, 20, .04), 0 40px 80px rgba(14, 26, 20, .2);
+    display: flex; flex-direction: column; align-items: stretch; gap: 32px; }
+  .box h2 { margin: 0; font-size: 46px; font-weight: 900; letter-spacing: -0.025em; line-height: 1.1; text-align: center; }
+  .box p { margin: 0; font-size: 26px; color: var(--muted); text-align: center; line-height: 1.45; }
+  .box .steps { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 20px; }
+  .box .steps li { display: flex; gap: 22px; align-items: flex-start; font-size: 30px; line-height: 1.35; }
+  .box .steps li b { flex: none; width: 52px; height: 52px; border-radius: 50%; display: grid; place-items: center; background: var(--mint); color: var(--green-dark); font-size: 25px; font-weight: 900; }
+  .row { display: flex; gap: 16px; justify-content: center; }
+  .row > * { flex: 1; }
+  .big { height: 116px; border-radius: 999px; border: 1px solid rgba(14, 26, 20, .16); background: var(--white); font-size: 32px; font-weight: 900; padding: 0 24px; }
+  .big:active { transform: translateY(1px); background: var(--surface); }
+  .big.yes { background: var(--green); border-color: var(--green); color: #fff; box-shadow: 0 8px 22px rgba(23, 139, 73, .24); }
+  .big.danger { background: var(--red); border-color: var(--red); color: #fff; }
+  #speedVal { font-size: 128px; font-weight: 900; text-align: center; letter-spacing: -0.04em; line-height: 1; }
+  #speed { -webkit-appearance: none; appearance: none; width: 100%; height: 14px; border-radius: 7px; background: var(--mint-deep); }
+  #speed::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 84px; height: 84px; border-radius: 50%; background: var(--green); border: 8px solid var(--white);
+    box-shadow: 0 4px 16px rgba(14, 26, 20, .25); }
+  #codeDots { display: flex; justify-content: center; gap: 28px; height: 56px; align-items: center; }
+  #codeDots i { width: 28px; height: 28px; border-radius: 50%; border: 3px solid var(--faint); }
+  #codeDots i.on { background: var(--ink); border-color: var(--ink); }
+  .keypad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+  .keypad .big { height: 110px; font-size: 40px; border-radius: 24px; }
+  #codeMsg { color: var(--red); font-weight: 700; min-height: 32px; }
+  .modelList { display: flex; flex-direction: column; gap: 12px; max-height: 900px; overflow-y: auto; }
+  .modelItem { border-radius: 18px; border: 1px solid var(--line); background: var(--white); padding: 20px 26px; text-align: left; display: flex; flex-direction: column; gap: 6px; }
+  .modelItem b { font-size: 25px; font-weight: 900; word-break: break-all; }
+  .modelItem span { font-size: 20px; color: var(--muted); }
+  .modelItem.on { border-color: var(--green); background: var(--mint); }
+
+  /* Wi-Fi */
+  .netList { display: flex; flex-direction: column; gap: 10px; max-height: 760px; overflow-y: auto; }
+  .net { display: flex; align-items: center; gap: 22px; padding: 22px 26px; border-radius: 18px; border: 1px solid var(--line); background: var(--white); text-align: left; }
+  .net.on { border-color: var(--green); background: var(--mint); }
+  .net .bars { display: flex; align-items: flex-end; gap: 4px; height: 30px; flex: none; }
+  .net .bars i { width: 7px; border-radius: 2px; background: var(--line); }
+  .net .bars i:nth-child(1) { height: 25%; } .net .bars i:nth-child(2) { height: 50%; } .net .bars i:nth-child(3) { height: 75%; } .net .bars i:nth-child(4) { height: 100%; }
+  .net .bars i.lit { background: var(--ink); }
+  .net .name { flex: 1; min-width: 0; }
+  .net .name b { display: block; font-size: 27px; font-weight: 900; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .net .name span { font-size: 20px; color: var(--muted); }
+  .net svg.i { font-size: 30px; color: var(--muted); }
+  .net.on svg.i { color: var(--green); }
+  .net:disabled { opacity: .45; }
+  .net.on:disabled { opacity: 1; }
+  #pwField { display: flex; align-items: center; gap: 16px; height: 96px; padding: 0 28px; border-radius: 18px; border: 2px solid var(--green); background: var(--white);
+    font-size: 34px; font-weight: 700; letter-spacing: .02em; overflow: hidden; white-space: nowrap; }
+  #pwText { flex: 1; overflow: hidden; text-overflow: clip; direction: rtl; text-align: left; }
+  #pwText:empty::before { content: "Password"; color: var(--faint); direction: ltr; }
+  #pwShow { flex: none; font-size: 22px; font-weight: 900; color: var(--green-dark); background: var(--mint); border: 0; border-radius: 999px; padding: 10px 18px; }
+  .kb { display: flex; flex-direction: column; gap: 10px; }
+  .kb .kr { display: flex; gap: 8px; justify-content: center; }
+  .kb button { flex: 1; max-width: 76px; height: 88px; border-radius: 14px; border: 1px solid var(--line); background: var(--surface); font-size: 32px; font-weight: 700; padding: 0; }
+  .kb button:active { background: var(--mint-deep); }
+  .kb button.wide { max-width: 130px; font-size: 22px; font-weight: 900; }
+  .kb button.space { max-width: none; flex: 4; font-size: 22px; color: var(--muted); }
+  .kb button.on { background: var(--ink); color: var(--white); border-color: var(--ink); }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute">
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 5v14l11-7z" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 11.5 12 4l9 7.5"/><path d="M5.5 10v10h13V10"/><path d="M10 20v-5.5h4V20"/></symbol>
+  <symbol id="i-open" viewBox="0 0 24 24"><path d="M12 3v5"/><path d="M5 8h14"/><path d="M5 8v8l-2 5"/><path d="M19 8v8l2 5"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M12 3v5"/><path d="M8 8h8"/><path d="M8 8v8l3 5"/><path d="M16 8v8l-3 5"/></symbol>
+  <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v8"/><path d="M6.6 6.6a8 8 0 1 0 10.8 0"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></symbol>
+  <symbol id="i-unlock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 7.5-2"/></symbol>
+  <symbol id="i-rec" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-square" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4"/><path d="M7 9l5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4 2.5 20h19z"/><path d="M12 10v4"/><path d="M12 17.5v.01"/></symbol>
+  <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M2.5 9a14 14 0 0 1 19 0"/><path d="M5.5 12.5a9.5 9.5 0 0 1 13 0"/><path d="M8.7 16a5 5 0 0 1 6.6 0"/><path d="M12 19.5v.01"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M21 12H8"/><path d="M8 6l-5 6 5 6"/><path d="M3 12h5" stroke="none"/></symbol>
+</svg>
+
+<!-- ================= front page ================= -->
+<main class="page" id="page">
+  <header class="topbar">
+    <img class="logo" src="brand/logo.png" alt="Easysort">
+    <div class="topright"><div class="status" id="status"><span class="dot"></span><span id="statusText">Starting</span></div><span class="clock" id="clock">--:--</span></div>
+  </header>
+
+  <div class="banner" id="banner" hidden><svg class="i"><use href="#i-alert"/></svg><span id="bannerText"></span></div>
+
+  <div class="camera" id="camera">
+    <img id="view" alt="" src="http://127.0.0.1:8770/stream?view=clean" draggable="false">
+    <span class="rec" id="recTag" hidden>Recording</span>
+    <div class="offline" id="offline" hidden>Camera offline<small>Reconnecting automatically</small></div>
+    <span id="modelTag" hidden></span><span id="camHint" hidden></span>
+  </div>
+
+  <div class="head"><span class="eyebrow" id="kpiTitle">Today</span><span class="muted" id="runInfo"></span></div>
+  <section class="figures">
+    <div class="fig"><strong id="kPicks">0</strong><span>Picked</span><em class="today">Today <b id="kPicksToday">0</b></em></div>
+    <div class="fig"><strong id="kRate">&ndash;</strong><span>Per minute</span><em id="kRateSub">while sorting</em></div>
+    <div class="fig"><strong id="kObjects">0</strong><span>Detected</span><em class="today">Today <b id="kObjectsToday">0</b></em></div>
+  </section>
+  <p class="meta"><span>Picked share<b id="kShare">&ndash;</b></span><span>Belt<b id="mBelt">&ndash;</b></span><span>Skipped<b id="mSkipped">0</b></span><span>Sorting today<b id="mTime">0:00</b></span><span id="kShareToday" hidden></span><span id="mFps" hidden></span></p>
+
+  <section class="activity">
+    <span class="eyebrow">Activity</span>
+    <ul id="events"></ul>
+    <div class="empty" id="eventsEmpty">No activity yet today.</div>
+  </section>
+</main>
+
+<!-- ================= robot controls ================= -->
+<section class="sheet" id="menu" hidden>
+  <div class="sheet-head">
+    <div style="display:flex;align-items:center"><h1>Robot controls</h1><span class="modechip" id="modeChip">Production</span></div>
+    <button class="iconbtn" type="button" id="menuClose" aria-label="Close"><svg class="i"><use href="#i-x"/></svg></button>
+  </div>
+
+  <div class="card">
+    <h2>Robot</h2>
+    <div class="jog" id="jogArea">
+      <div class="gripcol">
+        <button class="key txt" type="button" data-grip="0"><svg class="i"><use href="#i-open"/></svg>Open</button>
+        <button class="key txt" type="button" data-grip="1"><svg class="i"><use href="#i-close"/></svg>Close</button>
+      </div>
+      <div class="pad">
+        <span></span>
+        <button class="key" type="button" data-axis="y" data-dir="1">&#9650;<small>Y+</small></button>
+        <span></span>
+        <button class="key" type="button" data-axis="x" data-dir="-1">&#9664;<small>X&minus;</small></button>
+        <button class="key home" type="button" id="homeBtn" aria-label="Home"><svg class="i"><use href="#i-home"/></svg></button>
+        <button class="key" type="button" data-axis="x" data-dir="1">&#9654;<small>X+</small></button>
+        <span></span>
+        <button class="key" type="button" data-axis="y" data-dir="-1">&#9660;<small>Y&minus;</small></button>
+        <span></span>
+      </div>
+      <div class="zcol">
+        <button class="key" type="button" data-axis="z" data-dir="1">&#9650;<small>Z up</small></button>
+        <div class="zlabel">Z</div>
+        <button class="key" type="button" data-axis="z" data-dir="-1">&#9660;<small>Z down</small></button>
+      </div>
+    </div>
+    <div class="readout"><span id="pos">Position unknown &middot; press Home</span></div>
+    <div id="panelMsg"></div>
+  </div>
+
+  <div class="card" id="admin" hidden>
+    <h2>Training data</h2>
+    <div class="btnrow">
+      <button class="btn" id="recBtn" type="button"><svg class="i"><use href="#i-rec"/></svg><span>Record</span></button>
+      <button class="btn" id="uploadBtn" type="button"><svg class="i"><use href="#i-upload"/></svg>Upload</button>
+    </div>
+    <div class="note" id="recMsg"></div>
+    <div class="note" id="uploadMsg"></div>
+    <h2 style="margin-top: 8px">Detector model</h2>
+    <button class="modelrow" id="modelBtn" type="button"><div><b id="modelName">&hellip;</b><span id="modelSub">Tap to choose another model</span></div><svg class="i"><use href="#i-chev"/></svg></button>
+    <div class="note" id="modelMsg"></div>
+    <h2 style="margin-top: 8px">Wi-Fi</h2>
+    <button class="modelrow" id="wifiBtn" type="button"><div><b id="wifiName">&hellip;</b><span id="wifiSub">Tap to see networks</span></div><svg class="i"><use href="#i-chev"/></svg></button>
+    <div class="note" id="wifiMsg"></div>
+  </div>
+
+  <div class="card">
+    <h2>System</h2>
+    <div class="btnrow">
+      <button class="btn danger" id="offBtn" type="button"><svg class="i"><use href="#i-power"/></svg>Turn off</button>
+      <button class="btn" id="adminBtn" type="button"><svg class="i"><use href="#i-lock"/></svg>Admin</button>
+      <button class="btn" id="exitAdminBtn" type="button" hidden><svg class="i"><use href="#i-unlock"/></svg>Exit admin</button>
+      <button class="btn wide" id="themeBtn" type="button"><svg class="i"><use href="#i-moon"/></svg><span>Dark mode</span></button>
+    </div>
+  </div>
+</section>
+
+<!-- ================= action bar ================= -->
+<nav class="actions">
+  <button class="act menu" id="menuBtn" type="button"><svg class="i"><use href="#i-menu"/></svg>Controls</button>
+  <button class="act start" id="startBtn" type="button"><svg class="i"><use href="#i-play"/></svg><span id="startText">Start sorting</span></button>
+  <button class="act stop" id="stopBtn" type="button">STOP</button>
+</nav>
+
+<!-- ================= dialogs ================= -->
+<div class="dialog" id="homeDlg" hidden>
+  <div class="box">
+    <h2>Home the robot?</h2>
+    <p>The robot moves to the top and turns the gripper straight.</p>
+    <div class="row"><button class="big yes" type="button" id="homeYes">Home</button><button class="big no" type="button" data-close>Cancel</button></div>
+  </div>
+</div>
+<div class="dialog" id="fingersDlg" hidden>
+  <div class="box">
+    <h2>Were the gripper fingers changed?</h2>
+    <p>Yes: after homing you lower the fingertips onto the belt to set the new height.</p>
+    <div class="row">
+      <button class="big" type="button" data-swapped="1">Yes</button>
+      <button class="big" type="button" data-swapped="0">No</button>
+    </div>
+    <button class="big no" type="button" data-close>Cancel</button>
+  </div>
+</div>
+<div class="dialog" id="speedDlg" hidden>
+  <div class="box">
+    <h2>Belt speed</h2>
+    <div id="speedVal">65 %</div>
+    <input id="speed" type="range" min="0" max="100" step="1" value="65">
+    <div class="row"><button class="big yes" type="button" id="goBtn">Start sorting</button><button class="big no" type="button" data-close>Cancel</button></div>
+  </div>
+</div>
+<div class="dialog" id="heightDlg" hidden>
+  <div class="box">
+    <h2>Set the fingertip height</h2>
+    <p>Lower Z until the fingertips just touch the belt, then press Done.</p>
+    <div class="row">
+      <button class="big" type="button" data-key="+">&#9650; 10</button>
+      <button class="big" type="button" data-key="]">&#9650; 1</button>
+      <button class="big" type="button" data-key="[">&#9660; 1</button>
+      <button class="big" type="button" data-key="-">&#9660; 10</button>
+    </div>
+    <button class="big yes" type="button" data-key="&#10;">Done</button>
+  </div>
+</div>
+<div class="dialog" id="offDlg" hidden>
+  <div class="box">
+    <h2>Turn the system off?</h2>
+    <p>The belt and the gripper are switched off and the computer shuts down.</p>
+    <div class="row"><button class="big danger" type="button" id="offYes">Turn off</button><button class="big no" type="button" data-close>Cancel</button></div>
+  </div>
+</div>
+<div class="dialog" id="offDone" hidden>
+  <div class="box">
+    <h2>Shutting down &middot; please wait</h2>
+    <ol class="steps">
+      <li><b>1</b><span>Do not unplug yet.</span></li>
+      <li><b>2</b><span>When the screens go black, pull the power plug.</span></li>
+      <li><b>3</b><span>To start again, plug the power back in. Everything starts by itself in about a minute.</span></li>
+    </ol>
+  </div>
+</div>
+<div class="dialog" id="modelDlg" hidden>
+  <div class="box">
+    <h2>Detector model</h2>
+    <p>Models in the models folder, newest first. Switching restarts the camera view (about 30 s).</p>
+    <div class="modelList" id="modelList"></div>
+    <button class="big no" type="button" data-close>Cancel</button>
+  </div>
+</div>
+<div class="dialog" id="wifiDlg" hidden>
+  <div class="box">
+    <h2>Wi-Fi networks</h2>
+    <p id="wifiDlgNote">Joining another network ends remote access over the current one.</p>
+    <div class="netList" id="netList"></div>
+    <div class="row"><button class="big" type="button" id="wifiScan">Search again</button><button class="big" type="button" data-close>Close</button></div>
+  </div>
+</div>
+<div class="dialog" id="pwDlg" hidden>
+  <div class="box" style="gap: 26px">
+    <h2 id="pwTitle">Password</h2>
+    <div id="pwField"><span id="pwText"></span><button type="button" id="pwShow">Show</button></div>
+    <div class="kb" id="kb"></div>
+    <div class="row"><button class="big yes" type="button" id="pwJoin">Join</button><button class="big" type="button" data-close>Cancel</button></div>
+  </div>
+</div>
+<div class="dialog" id="codeDlg" hidden>
+  <div class="box">
+    <h2>Admin code</h2>
+    <div id="codeDots"></div>
+    <p id="codeMsg"></p>
+    <div class="keypad">
+      <button class="big" type="button" data-digit="1">1</button><button class="big" type="button" data-digit="2">2</button><button class="big" type="button" data-digit="3">3</button>
+      <button class="big" type="button" data-digit="4">4</button><button class="big" type="button" data-digit="5">5</button><button class="big" type="button" data-digit="6">6</button>
+      <button class="big" type="button" data-digit="7">7</button><button class="big" type="button" data-digit="8">8</button><button class="big" type="button" data-digit="9">9</button>
+      <button class="big no" type="button" id="codeBack">&#9003;</button><button class="big" type="button" data-digit="0">0</button><button class="big no" type="button" data-close><svg class="i"><use href="#i-x"/></svg></button>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = (sel) => document.querySelector(sel);
+const LIVE = "http://127.0.0.1:8770";   // live.py
+const view = $("#view");
+const menu = $("#menu");
+const handlers = () => (window.webkit && window.webkit.messageHandlers) || {};
+function panel(cmd) {
+  if (handlers().panel) handlers().panel.postMessage(JSON.stringify(cmd));
+  else $("#panelMsg").textContent = "Robot controls only work on the touchscreen (kiosk.py)";
+}
+// Buttons fire on the first touch or press, not on release ("click" alone missed 2 of 10 synthetic
+// clicks); "click" stays as a fallback. One action per button per 400 ms.
+// A dialog's buttons ignore presses for DIALOG_GUARD_MS after it opens: the touchscreen's tap that
+// opened it lands again on whatever is under the finger then (it answered "No" to the fingers
+// question by itself, 2026-11-17).
+// The same happens when a press closes a dialog: WebKitGTK still sends the tap's mousedown/click
+// (preventDefault on touchstart doesn't stop them) after the dialog is gone, so they hit the button
+// that was behind it (Home > Yes pressed Turn off, its Cancel then pressed Admin, 2026-11-27). So
+// mouse events within TOUCH_ECHO_MS of any touch are ignored (a finger's touchstart already counted),
+// and a press on another button within SWITCH_GUARD_MS of the last handled one is taken as the same
+// tap landing again (that also covers mouse/XTEST clicks). STOP is exempt from the switch guard.
+const DIALOG_GUARD_MS = 600;
+const TOUCH_ECHO_MS = 1000;
+const SWITCH_GUARD_MS = 400;
+let dialogShownAt = 0;
+let lastTouch = 0;
+let lastPressAt = 0, lastPressEl = null;
+document.addEventListener("touchstart", () => { lastTouch = Date.now(); }, {capture: true, passive: true});
+function samePress(el, now) {
+  if (el !== lastPressEl && el.id !== "stopBtn" && now - lastPressAt < SWITCH_GUARD_MS) return true;
+  lastPressAt = now;
+  lastPressEl = el;
+  return false;
+}
+function onPress(el, fn, gap = 400) {
+  let last = 0;
+  const inDialog = !!el.closest(".dialog");
+  const go = (event) => {
+    event.preventDefault();
+    const now = Date.now();
+    if (inDialog && now - dialogShownAt < DIALOG_GUARD_MS) return;
+    if (event.type !== "touchstart" && now - lastTouch < TOUCH_ECHO_MS) return;
+    if (now - last < gap) return;
+    if (samePress(el, now)) return;
+    last = now;
+    fn(event);
+  };
+  for (const type of ["touchstart", "mousedown", "click"]) el.addEventListener(type, go);
+}
+const pad2 = (n) => String(n).padStart(2, "0");
+function hms(s) {
+  s = Math.max(0, Math.round(s || 0));
+  const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60;
+  return h ? `${h}:${pad2(m)}:${pad2(s % 60)}` : `${m}:${pad2(s % 60)}`;
+}
+const clockText = (t) => { const d = new Date(t * 1000); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
+
+// ---- light / dark theme, remembered on this screen ----
+function setTheme(dark) {
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  $("#themeBtn use").setAttribute("href", dark ? "#i-sun" : "#i-moon");
+  $("#themeBtn span").textContent = dark ? "Light mode" : "Dark mode";
+  try { localStorage.setItem("theme", dark ? "dark" : "light"); } catch (err) {}
+}
+let savedTheme = "light";
+try { savedTheme = localStorage.getItem("theme") || "light"; } catch (err) {}
+setTheme(savedTheme === "dark");
+onPress($("#themeBtn"), () => setTheme(document.documentElement.dataset.theme !== "dark"));
+
+// ---- clock ----
+function tick() { $("#clock").textContent = clockText(Date.now() / 1000); }
+tick(); setInterval(tick, 5000);
+
+// ---- camera: the clean view (outlines only, live.py /stream?view=clean); a tap switches to the full
+// engineering image (labels, grid, pick line and the prediction panel) and back ----
+let fullView = false;
+const streamUrl = () => LIVE + "/stream?" + (fullView ? "" : "view=clean&") + Date.now();
+onPress($("#camera"), () => {
+  fullView = !fullView;
+  $("#camera").classList.toggle("full", fullView);
+  $("#camHint").textContent = fullView ? "Tap for camera" : "Tap for details";
+  view.src = streamUrl();
+});
+
+// ---- robot controls sheet ----
+function setMenu(open) {
+  menu.hidden = !open;
+  $("#menuBtn").classList.toggle("on", open);
+  if (open) panel({cmd: "state"});
+}
+onPress($("#menuBtn"), () => setMenu(menu.hidden));
+onPress($("#menuClose"), () => setMenu(false));
+
+// ---- banner: problems and STOP results ----
+let bannerTimer = null;
+function banner(text, bad = false, ms = 10000) {
+  $("#bannerText").textContent = text;
+  $("#banner").classList.toggle("bad", bad);
+  $("#banner").hidden = false;
+  clearTimeout(bannerTimer);
+  bannerTimer = setTimeout(() => { $("#banner").hidden = true; }, ms);
+}
+onPress($("#banner"), () => { $("#banner").hidden = true; });
+
+// ---- STOP: kiosk.py runs robot_stop.stop() (and drops queued jogs) and calls stopResult ----
+function stopResult(text) { banner(text, false, 8000); }
+onPress($("#stopBtn"), () => {
+  if (handlers().stop) handlers().stop.postMessage("stop");
+  else stopResult("STOP only works on the touchscreen (kiosk.py)");
+}, 500);
+
+// ---- dialogs ----
+function show(id) {
+  if (id) dialogShownAt = Date.now();
+  document.querySelectorAll(".dialog").forEach((d) => { d.hidden = d.id !== id; });
+}
+function closeDialogs() { show(null); }
+document.querySelectorAll("[data-close]").forEach((b) => onPress(b, closeDialogs));
+
+// ---- home and jog ----
+onPress($("#homeBtn"), () => { if (!state.running) show("homeDlg"); });
+onPress($("#homeYes"), () => { closeDialogs(); panel({cmd: "home"}); });
+document.querySelectorAll("[data-grip]").forEach((b) => onPress(b, () => panel({cmd: "grip", close: b.dataset.grip === "1"})));
+document.querySelectorAll("[data-axis]").forEach((b) => onPress(b, () => {
+  panel({cmd: "jog", axis: b.dataset.axis, dir: Number(b.dataset.dir)});
+}, 250));
+
+// ---- start belt_pick.py: fingers changed? then the belt speed ----
+let swapped = false;
+const speed = $("#speed");
+try { const saved = localStorage.getItem("beltSpeed"); if (saved !== null) speed.value = saved; } catch (err) {}
+function showSpeed() { $("#speedVal").textContent = `${speed.value} %`; }
+speed.addEventListener("input", showSpeed);
+showSpeed();
+onPress($("#startBtn"), () => { if (!state.running && !state.busy) show("fingersDlg"); });
+document.querySelectorAll("[data-swapped]").forEach((b) => onPress(b, () => {
+  swapped = b.dataset.swapped === "1";
+  show("speedDlg");
+}));
+onPress($("#goBtn"), () => {
+  try { localStorage.setItem("beltSpeed", speed.value); } catch (err) {}
+  closeDialogs();
+  setMenu(false);
+  panel({cmd: "start", swapped, belt: Number(speed.value)});
+});
+document.querySelectorAll("[data-key]").forEach((b) => onPress(b, () => panel({cmd: "key", key: b.dataset.key}), 250));
+
+// ---- production / admin mode. Production at every start; admin needs ADMIN_CODE. ----
+const ADMIN_CODE = "5555";
+let admin = false;
+function setAdmin(on) {
+  admin = on;
+  $("#admin").hidden = !on;
+  $("#adminBtn").hidden = on;
+  $("#exitAdminBtn").hidden = !on;
+  $("#modeChip").textContent = on ? "Admin" : "Production";
+  $("#modeChip").classList.toggle("admin", on);
+  if (on) { pollRecord(); modelsMsg({cmd: "list"}); wifiMsg({cmd: "status"}); }
+}
+let code = "";
+function showCode(msg = "") {
+  $("#codeDots").innerHTML = Array.from({length: ADMIN_CODE.length}, (_, i) => `<i class="${i < code.length ? "on" : ""}"></i>`).join("");
+  $("#codeMsg").textContent = msg;
+}
+onPress($("#adminBtn"), () => { code = ""; showCode(); show("codeDlg"); });
+onPress($("#exitAdminBtn"), () => setAdmin(false));
+// Keypad: the same digit is often tapped quickly ("5555"), which onPress's 400 ms gap per button would
+// drop. A finger gives touchstart (WebKitGTK sends it no pointerdown: a pointerdown-only keypad ignored
+// fingers, 2026-11-26), maybe followed by mousedown/click for the same tap; a mouse or XTEST gives
+// pointerdown, mousedown, click. So every touchstart counts (KEY_GAP_MS apart), anything else counts only
+// with no touch in the last TOUCH_ECHO_MS and nothing counted in the last MOUSE_GAP_MS.
+const KEY_GAP_MS = 100;
+const MOUSE_GAP_MS = 250;
+function onKey(el, fn) {
+  let last = 0;
+  const go = (event) => {
+    event.preventDefault();
+    const now = Date.now();
+    if (now - dialogShownAt < DIALOG_GUARD_MS) return;
+    if (event.type === "touchstart") {
+      lastTouch = now;
+      if (now - last < KEY_GAP_MS) return;
+    } else if (now - lastTouch < TOUCH_ECHO_MS || now - last < MOUSE_GAP_MS) return;
+    last = now;
+    lastPressAt = now;
+    lastPressEl = el;
+    fn();
+  };
+  for (const type of ["touchstart", "pointerdown", "mousedown", "click"]) el.addEventListener(type, go);
+}
+document.querySelectorAll("[data-digit]").forEach((b) => onKey(b, () => {
+  if (code.length >= ADMIN_CODE.length) return;
+  code += b.dataset.digit;
+  showCode();
+  if (code.length < ADMIN_CODE.length) return;
+  if (code === ADMIN_CODE) { closeDialogs(); setAdmin(true); }
+  else { code = ""; showCode("Wrong code"); }
+}));
+onKey($("#codeBack"), () => { code = code.slice(0, -1); showCode(); });
+
+// ---- admin: training pictures, recorded by live.py (frame_record.py) ----
+let rec = {};
+async function recordCmd(path) {
+  try {
+    rec = await (await fetch(LIVE + path, {method: "POST", cache: "no-store"})).json();
+  } catch (err) {
+    rec = {message: "The camera program is not answering: not recording"};
+  }
+  showRecord();
+}
+async function pollRecord() {
+  try { rec = await (await fetch(LIVE + "/record", {cache: "no-store"})).json(); } catch (err) { rec = {}; }
+  showRecord();
+}
+function showRecord() {
+  const btn = $("#recBtn");
+  btn.classList.toggle("rec", !!rec.recording);
+  btn.querySelector("use").setAttribute("href", rec.recording ? "#i-square" : "#i-rec");
+  btn.querySelector("span").textContent = rec.recording ? "Stop recording" : "Record";
+  $("#recTag").hidden = !rec.recording;
+  $("#recMsg").textContent = rec.recording
+    ? `Recording ${hms(rec.seconds)} · ${rec.saved} pictures · ${rec.free_gb} GB free`
+    : (rec.message || (rec.folder ? `Last recording: ${rec.folder}` : "Saves 2 pictures per second from the camera."));
+}
+onPress($("#recBtn"), () => recordCmd(rec.recording ? "/record/stop" : "/record/start"), 800);
+setInterval(() => { if (admin || rec.recording) pollRecord(); }, 1000);
+
+// ---- admin: upload new pictures to Roboflow (kiosk.py runs roboflow_upload.py) ----
+onPress($("#uploadBtn"), () => {
+  if (handlers().upload) handlers().upload.postMessage("upload");
+  else $("#uploadMsg").textContent = "Upload only works on the touchscreen (kiosk.py)";
+}, 800);
+function uploadUpdate(u) {
+  $("#uploadBtn").disabled = u.running;
+  $("#uploadMsg").textContent = u.text || "";
+}
+
+// ---- admin: detector model (kiosk.py lists models/ and switches; live_watch.sh restarts live.py) ----
+let modelsState = {models: [], selected: ""};
+function modelsMsg(cmd) {
+  if (handlers().models) handlers().models.postMessage(JSON.stringify(cmd));
+  else $("#modelMsg").textContent = "Models can only be chosen on the touchscreen (kiosk.py)";
+}
+function ageText(t) {
+  const days = Math.floor((Date.now() / 1000 - t) / 86400);
+  return days < 1 ? "today" : days === 1 ? "yesterday" : `${days} days ago`;
+}
+function modelsUpdate(st) {
+  modelsState = st;
+  $("#modelName").textContent = st.selected;
+  const cur = st.models.find((m) => m.name === st.selected);
+  $("#modelSub").textContent = cur ? `${cur.model_type} · ${cur.classes.join(", ")} · added ${ageText(cur.modified)}` : "Tap to choose a model";
+  if (st.msg) $("#modelMsg").textContent = st.msg;
+  const list = $("#modelList");
+  list.innerHTML = "";
+  for (const m of st.models) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "modelItem" + (m.name === st.selected ? " on" : "");
+    b.innerHTML = "<b></b><span></span>";
+    b.querySelector("b").textContent = m.name;
+    b.querySelector("span").textContent = `${m.name === st.selected ? "In use · " : ""}${m.model_type} · ${m.classes.join(", ")} · added ${ageText(m.modified)}`;
+    onPress(b, () => {
+      closeDialogs();
+      if (m.name === modelsState.selected) return;
+      $("#modelMsg").textContent = `Switching to ${m.name}…`;
+      modelsMsg({cmd: "use", name: m.name});
+    });
+    list.appendChild(b);
+  }
+  if (!st.models.length) list.textContent = "No models in the models folder";
+}
+onPress($("#modelBtn"), () => { modelsMsg({cmd: "list"}); show("modelDlg"); });
+
+// ---- admin: Wi-Fi (kiosk.py runs wifi.py / nmcli and answers wifiUpdate) ----
+let wifiState = {status: null, networks: [], busy: null, msg: ""};
+function wifiMsg(cmd) {
+  if (handlers().wifi) handlers().wifi.postMessage(JSON.stringify(cmd));
+  else $("#wifiMsg").textContent = "Wi-Fi can only be changed on the touchscreen (kiosk.py)";
+}
+function bars(signal) {
+  const lit = signal >= 75 ? 4 : signal >= 50 ? 3 : signal >= 25 ? 2 : 1;
+  return `<span class="bars">${[1, 2, 3, 4].map((n) => `<i class="${n <= lit ? "lit" : ""}"></i>`).join("")}</span>`;
+}
+function wifiUpdate(w) {
+  wifiState = w;
+  const st = w.status;
+  $("#wifiName").textContent = !st ? "…" : !st.device ? "No Wi-Fi adapter" : st.ssid || "Not connected";
+  $("#wifiSub").textContent = w.busy ? w.busy : st && st.ssid ? `Connected · ${st.ip || "no address yet"} · tap to change` : "Tap to choose a network";
+  $("#wifiMsg").textContent = w.msg || "";
+  $("#wifiMsg").style.color = w.ok === false ? "var(--red-dark)" : "";
+  $("#wifiDlgNote").textContent = w.busy || "Joining another network ends remote access over the current one.";
+  $("#wifiScan").disabled = !!w.busy;
+  const list = $("#netList");
+  list.innerHTML = "";
+  for (const n of w.networks) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "net" + (n.in_use ? " on" : "");
+    b.disabled = !!w.busy || n.in_use;
+    b.innerHTML = bars(n.signal) + "<div class='name'><b></b><span></span></div>" + (n.in_use ? "<svg class='i'><use href='#i-check'/></svg>" : n.secure ? "<svg class='i'><use href='#i-lock'/></svg>" : "");
+    b.querySelector("b").textContent = n.ssid;
+    b.querySelector(".name span").textContent = n.in_use ? "Connected" : n.enterprise ? "Company login (not supported here)" : n.known ? "Saved" : n.secure ? "Password needed" : "Open network";
+    if (n.enterprise && !n.known) b.disabled = true;
+    onPress(b, () => {
+      if (n.secure && !n.known) return askPassword(n.ssid);
+      closeDialogs();
+      wifiMsg({cmd: "connect", ssid: n.ssid});
+    });
+    list.appendChild(b);
+  }
+  if (!w.networks.length) list.innerHTML = `<p>${w.busy ? "Searching…" : "No networks found. Search again."}</p>`;
+}
+onPress($("#wifiBtn"), () => { show("wifiDlg"); wifiMsg({cmd: "scan"}); });
+onPress($("#wifiScan"), () => wifiMsg({cmd: "scan"}));
+
+// On-screen keyboard for the password (no keyboard on site). Keys use onKey, so quick repeats count.
+const KB = {
+  lower: ["1234567890", "qwertyuiop", "asdfghjkl", "⇧zxcvbnm⌫", "#  ✓"],
+  upper: ["1234567890", "QWERTYUIOP", "ASDFGHJKL", "⇧ZXCVBNM⌫", "#  ✓"],
+  symbols: ["1234567890", "!@#$%&*()-", "_=+[]{};:'", "\"\\/?<>,.⌫", "a  ✓"],
+};
+let kbMode = "lower", pw = "", pwSsid = "", pwVisible = false;
+function showPw() {
+  $("#pwText").textContent = pwVisible ? pw : "•".repeat(pw.length);
+  $("#pwShow").textContent = pwVisible ? "Hide" : "Show";
+}
+function buildKb() {
+  const kb = $("#kb");
+  kb.innerHTML = "";
+  for (const row of KB[kbMode]) {
+    const r = document.createElement("div");
+    r.className = "kr";
+    for (const ch of [...row]) {
+      if (ch === " ") continue;
+      const b = document.createElement("button");
+      b.type = "button";
+      if (ch === "⇧") { b.textContent = "⇧"; b.className = "wide" + (kbMode === "upper" ? " on" : ""); onKey(b, () => { kbMode = kbMode === "upper" ? "lower" : "upper"; buildKb(); }); }
+      else if (ch === "⌫") { b.textContent = "⌫"; b.className = "wide"; onKey(b, () => { pw = pw.slice(0, -1); showPw(); }); }
+      else if (ch === "#" || (ch === "a" && row.startsWith("a "))) { b.textContent = ch === "#" ? "#+=" : "abc"; b.className = "wide"; onKey(b, () => { kbMode = ch === "#" ? "symbols" : "lower"; buildKb(); }); }
+      else if (ch === "✓") {
+        const sp = document.createElement("button");
+        sp.type = "button"; sp.className = "space"; sp.textContent = "space";
+        onKey(sp, () => { pw += " "; showPw(); });
+        r.appendChild(sp);
+        continue;
+      }
+      else { b.textContent = ch; onKey(b, () => { pw += ch; showPw(); if (kbMode === "upper") { kbMode = "lower"; buildKb(); } }); }
+      r.appendChild(b);
+    }
+    kb.appendChild(r);
+  }
+}
+function askPassword(ssid) {
+  pwSsid = ssid; pw = ""; pwVisible = false; kbMode = "lower";
+  $("#pwTitle").textContent = ssid;
+  buildKb(); showPw();
+  show("pwDlg");
+}
+onKey($("#pwShow"), () => { pwVisible = !pwVisible; showPw(); });
+onPress($("#pwJoin"), () => {
+  if (!pw) return;
+  closeDialogs();
+  wifiMsg({cmd: "connect", ssid: pwSsid, password: pw});
+  pw = "";
+});
+
+// ---- turn the system off (both modes; robot_panel refuses while belt_pick.py runs) ----
+onPress($("#offBtn"), () => show("offDlg"));
+onPress($("#offYes"), () => { show("offDone"); panel({cmd: "poweroff"}); });
+
+// ---- status pill: camera, robot run, homing ----
+let live = {ready: false};
+let cameraDown = false;
+let state = {};
+function showStatus() {
+  const pill = $("#status");
+  let cls = "", text = "Ready";
+  if (cameraDown) { cls = "bad"; text = "Camera offline"; }
+  else if (state.running) { cls = "ok"; text = "Sorting"; }
+  else if (state.busy) { cls = "warn"; text = state.busy; }
+  else if (!live.ready) { cls = "warn"; text = "Starting camera"; }
+  pill.className = "status " + cls;
+  $("#statusText").textContent = text;
+}
+
+// ---- state from robot_panel.Panel (via kiosk.py) ----
+let lastProblem = "";
+function panelUpdate(s) {
+  state = s;
+  const locked = s.running || !!s.busy;
+  $("#jogArea").classList.toggle("dim", locked);
+  document.querySelectorAll("#jogArea .key").forEach((b) => { b.disabled = locked; });
+  const start = $("#startBtn");
+  start.disabled = locked;
+  start.querySelector("use").setAttribute("href", s.running ? "#i-rec" : "#i-play");
+  $("#pos").textContent = s.busy ? `${s.busy}…`
+    : s.running ? "The robot is sorting · press STOP to end"
+    : s.pos ? `X ${s.pos[0].toFixed(1)}    Y ${s.pos[1].toFixed(1)}    Z ${s.pos[2].toFixed(1)}`
+    : "Position unknown · press Home";
+  $("#panelMsg").textContent = s.msg && !s.msg.startsWith("!") ? s.msg : "";
+  // Problems (messages starting with "!") show in the banner, also with the controls closed.
+  if (s.msg && s.msg.startsWith("!") && s.msg !== lastProblem) {
+    banner(s.msg.slice(1).trim(), true, 30000);
+    if (!$("#offDone").hidden) closeDialogs();
+  }
+  lastProblem = s.msg;
+  const heightDlg = $("#heightDlg");
+  if (s.height_mode && heightDlg.hidden) show("heightDlg");
+  if (!s.height_mode && !heightDlg.hidden) closeDialogs();
+  showStatus();
+  showStartText();
+}
+
+// ---- numbers from line_stats.LineStats (via kiosk.py, every second) ----
+let stats = null;
+function num(v) { return v === null || v === undefined ? "–" : v.toLocaleString("en-US"); }
+function showStartText() {
+  const run = stats && stats.run;
+  $("#startText").textContent = state.running ? `Sorting · ${hms(run && run.active ? run.elapsed_s : 0)}` : "Start sorting";
+}
+function statsUpdate(st) {
+  stats = st;
+  const run = st.run, day = st.today;
+  $("#kpiTitle").textContent = run && run.active ? "This run" : run ? "Last run" : "Today";
+  $("#runInfo").textContent = run ? `${run.active ? "Started" : "Ran"} ${clockText(run.started)} · ${hms(run.elapsed_s)}` : "No run yet";
+  const r = run || {picks: day.picks, objects: day.objects, share: day.share, rate_per_min: null, skipped: day.skipped};
+  document.querySelectorAll(".fig .today").forEach((e) => { e.style.visibility = run ? "visible" : "hidden"; });
+  $("#kPicks").textContent = num(r.picks);
+  $("#kPicksToday").textContent = num(day.picks);
+  $("#kObjects").textContent = num(r.objects);
+  $("#kObjectsToday").textContent = num(day.objects);
+  $("#kRate").innerHTML = r.rate_per_min === null || r.rate_per_min === undefined ? "–" : `${r.rate_per_min.toFixed(1)}`;
+  $("#kRateSub").textContent = run && run.active ? "last 5 minutes" : "while sorting";
+  $("#kShare").innerHTML = r.share === null || r.share === undefined ? "–" : `${r.share} %`;
+  $("#kShareToday").textContent = day.share === null || day.share === undefined ? "–" : `${day.share} %`;
+  $("#mSkipped").textContent = num(r.skipped);
+  $("#mTime").textContent = hms(day.sorting_s);
+  const ul = $("#events");
+  ul.innerHTML = "";
+  for (const e of st.events.slice(0, 6)) {
+    const li = document.createElement("li");
+    li.className = e.kind;
+    li.innerHTML = "<time></time><span class='k'></span><span></span>";
+    li.querySelector("time").textContent = clockText(e.t);
+    li.lastChild.textContent = e.text;
+    ul.appendChild(li);
+  }
+  $("#eventsEmpty").hidden = st.events.length > 0;
+  showStartText();
+}
+
+// ---- live.py /stats: camera state, belt speed, detector rate. Reconnect the MJPEG stream when
+// live.py restarts or its camera drops: an ended stream fires no "error" in WebKit, so reload the
+// image once /stats is ready again after a gap ----
+function reconnect() { view.src = streamUrl(); }
+view.addEventListener("error", () => setTimeout(reconnect, 2000));
+let down = false;
+setInterval(async () => {
+  let s = null;
+  try { s = await (await fetch(LIVE + "/stats", {cache: "no-store"})).json(); } catch (err) {}
+  live = s || {ready: false};
+  cameraDown = !s || (!s.ready && /camera|could not open/i.test(s.message || ""));
+  $("#offline").hidden = !(cameraDown || !s);
+  if (!live.ready) down = true;
+  else if (down) { down = false; reconnect(); }
+  $("#mBelt").innerHTML = live.belt_speed_mm_s ? `${Math.round(live.belt_speed_mm_s)}<small>mm/s</small>` : "–";
+  $("#mFps").innerHTML = live.ready && live.fps ? `${live.fps.toFixed(1)}<small>fps</small>` : "–";
+  $("#modelTag").textContent = live.model_id ? live.model_id.replace(/\+sam2\.1_t$/, " + SAM") : (live.message || "Detector");
+  showStatus();
+}, 2000);
+
+showCode();
+showStatus();
+</script>
+</body>
+</html>

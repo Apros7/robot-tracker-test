@@ -1,0 +1,32 @@
+/*
+ * Header pin 29 (soc_gpio32_pq5, gpiochip0 line 105) as a GPIO output for the
+ * gripper valve (valve_gpio.py). JetPack 6 boots this pad with tristate=1 and
+ * enable-input=1, so the GPIO line changes but the pin stays at 0 V.
+ * Pull-down keeps the valve off while no program holds the line.
+ * Build: dtc -@ -I dts -O dtb -o pin29_valve.dtbo pin29_valve.dts
+ * Install: README "Valve pin overlay".
+ */
+/dts-v1/;
+/plugin/;
+
+/ {
+	overlay-name = "Pin 29 valve GPIO";
+	compatible = "nvidia,p3768-0000+p3767-0005-super";
+
+	fragment@0 {
+		target = <&pinmux>;
+		__overlay__ {
+			pinctrl-names = "default";
+			pinctrl-0 = <&valve_pinmux>;
+			valve_pinmux: valve-pinmux {
+				hdr40-pin29 {
+					nvidia,pins = "soc_gpio32_pq5";
+					nvidia,function = "rsvd0";
+					nvidia,pull = <1>;
+					nvidia,tristate = <0>;
+					nvidia,enable-input = <0>;
+				};
+			};
+		};
+	};
+};

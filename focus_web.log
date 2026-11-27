@@ -1,0 +1,16 @@
+camera 2048x1536, focus range (0, 127, 1), focus 20
+open http://<this device's ip>:8772
+recording to /home/easysort/robot-tracker-test/recordings/video_2026-11-14_13-00-15.mp4 (focus 20)
+Saved video_2026-11-14_13-00-15.mp4 (1049 frames, 75.9 s, 13.8 fps)
+recording to /home/easysort/robot-tracker-test/recordings/video_2026-11-14_13-02-22.mp4 (focus 20)
+Saved video_2026-11-14_13-02-22.mp4 (821 frames, 55.0 s, 14.9 fps)
+Traceback (most recent call last):
+  File "/home/easysort/robot-tracker-test/focus_web.py", line 459, in <module>
+    main()
+  File "/home/easysort/robot-tracker-test/focus_web.py", line 453, in main
+    server.serve_forever()
+  File "/usr/lib/python3.10/socketserver.py", line 232, in serve_forever
+    ready = selector.select(poll_interval)
+  File "/usr/lib/python3.10/selectors.py", line 416, in select
+    fd_event_list = self._selector.poll(timeout)
+KeyboardInterrupt
