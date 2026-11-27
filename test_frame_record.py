@@ -10,6 +10,13 @@ import frame_record
 import roboflow_upload
 
 
+def setUpModule():
+    # The rig's own upload_target.json must not change what these tests upload.
+    patcher = mock.patch.object(roboflow_upload, "TARGET", Path(tempfile.mkdtemp()) / "none.json")
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 def wait_written(folder, n, timeout=5.0):
     end = time.time() + timeout
     while time.time() < end and len(list(folder.glob("*.jpg"))) < n:
@@ -20,7 +27,7 @@ def wait_written(folder, n, timeout=5.0):
 class FrameRecorderTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
-        self.rec = frame_record.FrameRecorder(self.tmp, interval_s=0.5, min_free_gb=0)
+        self.rec = frame_record.FrameRecorder(self.tmp, interval_s=0.5, min_free_gb=0, mount=None)
         self.frame = np.zeros((8, 8, 3), np.uint8)
 
     def test_nothing_saved_before_start(self):
@@ -59,10 +66,32 @@ class FrameRecorderTest(unittest.TestCase):
         self.assertIs(frame_record.cut(frame, None), frame)
 
     def test_refuses_to_start_on_a_full_disk(self):
-        rec = frame_record.FrameRecorder(self.tmp, min_free_gb=1e9)
+        rec = frame_record.FrameRecorder(self.tmp, min_free_gb=1e9, mount=None)
         status = rec.start()
         self.assertFalse(status["recording"])
-        self.assertIn("Disk nearly full", status["message"])
+        self.assertIn("nearly full", status["message"])
+
+    def test_refuses_to_start_without_the_usb_drive(self):
+        out = self.tmp / "not_mounted" / "recordings"
+        rec = frame_record.FrameRecorder(out, min_free_gb=0, mount=self.tmp / "not_mounted")
+        status = rec.start()
+        self.assertFalse(status["recording"])
+        self.assertIn("USB drive not plugged in", status["message"])
+        self.assertFalse(out.exists())   # nothing written to the Jetson's own disk
+        self.assertEqual(status["free_gb"], 0.0)
+
+    def test_records_on_the_usb_drive_by_default(self):
+        self.assertEqual(frame_record.OUT_DIR, frame_record.USB_MOUNT / "recordings")
+        self.assertEqual(frame_record.FrameRecorder().mount, frame_record.USB_MOUNT)
+
+    def test_stops_when_the_drive_is_pulled(self):
+        self.rec.start()
+        self.rec.mount = self.tmp / "gone"
+        for i in range(20):
+            self.rec.offer(self.frame, 100.0 + i)
+        status = self.rec.status()
+        self.assertFalse(status["recording"])
+        self.assertIn("USB drive removed", status["message"])
 
 
 class PendingTest(unittest.TestCase):
@@ -89,7 +118,7 @@ class PendingTest(unittest.TestCase):
 
         def fake_upload(key, project, path, batch_name, split):
             calls.append((project, Path(path).name, batch_name))
-            if len(calls) == 2:
+            if Path(path).name.endswith("_000001.jpg") and len(calls) <= 3:
                 raise RuntimeError("network down")
 
         env = {"ROBOFLOW_UPLOAD_API_KEY": "k", "ROBOFLOW_UPLOAD_PROJECT": "ws/proj"}
@@ -99,10 +128,76 @@ class PendingTest(unittest.TestCase):
                 mock.patch.dict("os.environ", env), mock.patch("sys.argv", ["x"]), \
                 mock.patch("roboflow.adapters.rfapi.upload_image", fake_upload):
             self.assertEqual(roboflow_upload.main(), 1)
-            self.assertEqual((folder / "uploaded.txt").read_text().split(), [f"{folder.name}_000000.jpg"])
+            self.assertEqual(sorted((folder / "uploaded.txt").read_text().split()),
+                             [f"{folder.name}_000000.jpg", f"{folder.name}_000002.jpg"])
             self.assertEqual(roboflow_upload.main(), 0)
-        self.assertEqual((folder / "uploaded.txt").read_text().split(), [f"{folder.name}_{i:06d}.jpg" for i in range(3)])
-        self.assertEqual(calls[0], ("proj", f"{folder.name}_000000.jpg", folder.name))
+        self.assertEqual(sorted((folder / "uploaded.txt").read_text().split()),
+                         [f"{folder.name}_{i:06d}.jpg" for i in range(3)])
+        self.assertEqual(calls[-1], ("proj", f"{folder.name}_000001.jpg", folder.name))
+
+    def test_uploads_overlap_and_progress_counts_one_by_one(self):
+        import io, threading, contextlib
+        tmp = Path(tempfile.mkdtemp())
+        folder = tmp / "frames_2026-11-27_10-00-00"
+        folder.mkdir()
+        for i in range(20):
+            (folder / f"{folder.name}_{i:06d}.jpg").write_bytes(b"x")
+        lock, now, peak = threading.Lock(), [0], [0]
+
+        def slow_upload(key, project, path, batch_name, split):
+            with lock:
+                now[0] += 1
+                peak[0] = max(peak[0], now[0])
+            time.sleep(0.05)
+            with lock:
+                now[0] -= 1
+
+        out = io.StringIO()
+        with mock.patch("roboflow.adapters.rfapi.upload_image", slow_upload), contextlib.redirect_stdout(out):
+            done, failed = roboflow_upload.upload_all("k", "p", roboflow_upload.pending(tmp), 20, workers=5)
+        self.assertEqual((done, failed, peak[0]), (20, None, 5))
+        self.assertEqual([l for l in out.getvalue().split("\n") if l.startswith("PROGRESS")],
+                         [f"PROGRESS {i} 20" for i in range(1, 21)])
+        self.assertEqual(len(set((folder / "uploaded.txt").read_text().split())), 20)
+
+
+
+class TargetTest(unittest.TestCase):
+    def test_target_overrides_the_project_and_skips_older_pictures(self):
+        tmp = Path(tempfile.mkdtemp())
+        folder = tmp / "frames_2026-11-27_10-00-00"
+        folder.mkdir()
+        for i, mtime in enumerate((1000, 2000, 3000)):
+            p = folder / f"{folder.name}_{i:06d}.jpg"
+            p.write_bytes(b"x")
+            import os
+            os.utime(p, (mtime, mtime))
+        target = tmp / "upload_target.json"
+        target.write_text('{"project": "ws/newproj", "since": 2000}')
+        calls = []
+
+        def fake_upload(key, project, path, batch_name, split):
+            calls.append((project, Path(path).name))
+
+        env = {"ROBOFLOW_UPLOAD_API_KEY": "k", "ROBOFLOW_UPLOAD_PROJECT": "oldproj"}
+        with mock.patch.object(roboflow_upload.frame_record, "OUT_DIR", tmp), \
+                mock.patch.object(roboflow_upload, "TARGET", target), \
+                mock.patch.object(roboflow_upload, "recording_now", return_value=None), \
+                mock.patch.dict("os.environ", env), mock.patch("sys.argv", ["x"]), \
+                mock.patch("roboflow.adapters.rfapi.upload_image", fake_upload):
+            self.assertEqual(roboflow_upload.main(), 0)
+        self.assertEqual(sorted(calls), [("newproj", f"{folder.name}_000001.jpg"), ("newproj", f"{folder.name}_000002.jpg")])
+
+    def test_without_a_target_file_nothing_changes(self):
+        self.assertEqual(roboflow_upload.load_target(Path(tempfile.mkdtemp()) / "none.json"), (None, None))
+
+    def test_a_broken_target_file_stops_the_upload(self):
+        tmp = Path(tempfile.mkdtemp())
+        bad = tmp / "upload_target.json"
+        bad.write_text("{not json")
+        with mock.patch.object(roboflow_upload, "TARGET", bad), mock.patch("sys.argv", ["x"]), \
+                mock.patch.dict("os.environ", {"ROBOFLOW_UPLOAD_API_KEY": "k", "ROBOFLOW_UPLOAD_PROJECT": "p"}):
+            self.assertEqual(roboflow_upload.main(), 1)
 
 
 if __name__ == "__main__":
