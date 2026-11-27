@@ -7,7 +7,8 @@
      (Ctrl-C to belt_pick.py / belt_follow.py via robot_stop.py; always on top, also over the controls).
      Robot controls (a sheet over the page): gripper Open / Close, Home (asks first), X/Y and Z jog,
      Turn off (asks first; robot_panel powers the Jetson off) and Admin (code ADMIN_CODE).
-     Admin mode adds: Record / Stop (training pictures, live.py /record), Upload to Roboflow (kiosk.py runs
+     Admin mode adds: Record / Stop (training pictures, live.py /record; Record first shows the rectangle
+     that will be saved on a still camera picture: Record, Edit (drag a new one) or Cancel), Upload to Roboflow (kiosk.py runs
      roboflow_upload.py), the detector model (kiosk.py "models" messages), Wi-Fi (kiosk.py "wifi" messages:
      network list, joining with an on-screen keyboard for the password) and Exit admin. The page always
      starts in production mode. Customers see this screen: no terminal output on it. -->
@@ -194,6 +195,12 @@
   .modelItem b { font-size: 25px; font-weight: 900; word-break: break-all; }
   .modelItem span { font-size: 20px; color: var(--muted); }
   .modelItem.on { border-color: var(--green); background: var(--mint); }
+
+  /* Record: the training pictures' rectangle on a still camera picture */
+  #recPic { position: relative; width: 100%; border-radius: 16px; overflow: hidden; background: #000; touch-action: none; }
+  #recPic img { display: block; width: 100%; height: auto; }
+  #recRect { position: absolute; border: 4px solid var(--green); box-shadow: 0 0 0 4000px rgba(0, 0, 0, .5); pointer-events: none; }
+  #recPic.editing #recRect { border-style: dashed; }
 
   /* Wi-Fi */
   .netList { display: flex; flex-direction: column; gap: 10px; max-height: 760px; overflow-y: auto; }
@@ -428,6 +435,23 @@
     <div class="row"><button class="big yes" type="button" id="pwJoin">Join</button><button class="big" type="button" data-close>Cancel</button></div>
   </div>
 </div>
+<div class="dialog" id="recDlg" hidden>
+  <div class="box" style="gap: 26px">
+    <h2>Record this area?</h2>
+    <p id="recDlgNote">Only the green rectangle is saved and uploaded.</p>
+    <div id="recPic"><img id="recImg" alt=""><div id="recRect" hidden></div></div>
+    <div class="row" id="recAsk">
+      <button class="big yes" type="button" id="recGo">Record</button>
+      <button class="big" type="button" id="recEdit">Edit</button>
+      <button class="big no" type="button" data-close>Cancel</button>
+    </div>
+    <div class="row" id="recEditRow" hidden>
+      <button class="big yes" type="button" id="recGo2">Record</button>
+      <button class="big" type="button" id="recReset">Detection crop</button>
+      <button class="big no" type="button" data-close>Cancel</button>
+    </div>
+  </div>
+</div>
 <div class="dialog" id="codeDlg" hidden>
   <div class="box">
     <h2>Admin code</h2>
@@ -469,7 +493,10 @@ const SWITCH_GUARD_MS = 400;
 let dialogShownAt = 0;
 let lastTouch = 0;
 let lastPressAt = 0, lastPressEl = null;
-document.addEventListener("touchstart", () => { lastTouch = Date.now(); }, {capture: true, passive: true});
+// Every touch event counts, not only touchstart: a finger held or dragged for over TOUCH_ECHO_MS still
+// gets WebKit's mouse copies (they broke the Record rectangle drag, 2026-11-27).
+for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"])
+  document.addEventListener(type, () => { lastTouch = Date.now(); }, {capture: true, passive: true});
 function samePress(el, now) {
   if (el !== lastPressEl && el.id !== "stopBtn" && now - lastPressAt < SWITCH_GUARD_MS) return true;
   lastPressAt = now;
@@ -644,9 +671,10 @@ onKey($("#codeBack"), () => { code = code.slice(0, -1); showCode(); });
 
 // ---- admin: training pictures, recorded by live.py (frame_record.py) ----
 let rec = {};
-async function recordCmd(path) {
+async function recordCmd(path, body) {
   try {
-    rec = await (await fetch(LIVE + path, {method: "POST", cache: "no-store"})).json();
+    // A plain-text body keeps it a simple request (no CORS preflight from this file:// page).
+    rec = await (await fetch(LIVE + path, {method: "POST", cache: "no-store", body: body ? JSON.stringify(body) : undefined})).json();
   } catch (err) {
     rec = {message: "The camera program is not answering: not recording"};
   }
@@ -664,9 +692,113 @@ function showRecord() {
   $("#recTag").hidden = !rec.recording;
   $("#recMsg").textContent = rec.recording
     ? `Recording ${hms(rec.seconds)} · ${rec.saved} pictures · ${rec.free_gb} GB free`
-    : (rec.message || (rec.folder ? `Last recording: ${rec.folder}` : "Saves 2 pictures per second from the camera."));
+    : (rec.message || (rec.folder ? `Last recording: ${rec.folder}` : "Saves 2 pictures per second of the chosen area."));
 }
-onPress($("#recBtn"), () => recordCmd(rec.recording ? "/record/stop" : "/record/start"), 800);
+onPress($("#recBtn"), () => { if (rec.recording) recordCmd("/record/stop"); else openRecDlg(); }, 800);
+
+// Record asks first: a still picture (live.py /snapshot, the page's 640-wide view) with the rectangle
+// that will be saved (GET /record's record_crop: the last one drawn here, else the detection crop).
+// Edit: drag a new one on the picture. Record sends it; "Detection crop" goes back to the detection crop.
+let recCrop = null, recView = null, recEdited = false, recDrag = null;
+async function openRecDlg() {
+  await pollRecord();
+  if (!rec.view) { $("#recMsg").textContent = "The camera program is not answering: not recording"; return; }
+  recCrop = rec.record_crop; recView = rec.view; recEdited = false; recDrag = null;
+  setRecEdit(false);
+  $("#recRect").hidden = true;
+  $("#recImg").onload = drawRecRect;
+  $("#recImg").src = LIVE + "/snapshot?t=" + Date.now();
+  show("recDlg");
+}
+function setRecEdit(on) {
+  $("#recPic").classList.toggle("editing", on);
+  $("#recAsk").hidden = on; $("#recEditRow").hidden = !on;
+  $("#recDlgNote").textContent = on ? "Drag a corner or an edge of the rectangle, or drag across the picture for a new one." : "Only the green rectangle is saved and uploaded.";
+}
+function drawRecRect() {
+  const r = $("#recRect");
+  if (!recCrop || !recView) { r.hidden = true; return; }
+  const [x1, y1, x2, y2] = recCrop, [w, h] = recView;
+  Object.assign(r.style, {left: `${100 * x1 / w}%`, top: `${100 * y1 / h}%`, width: `${100 * (x2 - x1) / w}%`, height: `${100 * (y2 - y1) / h}%`});
+  r.hidden = false;
+}
+// Dragging: a finger is followed by its touch identifier only, from touchstart to touchend/touchcancel.
+// Mouse events count only with no touch event in the last TOUCH_ECHO_MS: WebKitGTK sends mouse copies
+// of a touch, and a copied mouseup ended the drag early, a copied mousedown started a new small rectangle.
+// A drag starting within REC_GRAB_PX (view px) of an edge or corner moves that edge or corner, so a
+// drag that does break off is carried on from where it stopped instead of starting over.
+const REC_GRAB_PX = 40, REC_MIN_PX = 16;   // live.py's MIN_CROP_PX is 16
+function recPoint(p) {
+  const box = $("#recImg").getBoundingClientRect();
+  const fx = Math.min(1, Math.max(0, (p.clientX - box.left) / box.width));
+  const fy = Math.min(1, Math.max(0, (p.clientY - box.top) / box.height));
+  return [Math.round(fx * recView[0]), Math.round(fy * recView[1])];
+}
+function recTouch(event) {   // the dragging finger's touch in this event, or null
+  for (const t of event.changedTouches || []) if (t.identifier === recDrag.id) return t;
+  return null;
+}
+function recIsEcho(event) { return !event.touches && Date.now() - lastTouch < TOUCH_ECHO_MS; }
+function recGrab([x, y]) {   // which edges a press at view (x, y) takes: [0|2|null, 1|3|null]
+  if (!recCrop) return [null, null];
+  const [x1, y1, x2, y2] = recCrop, g = REC_GRAB_PX;
+  if (x < x1 - g || x > x2 + g || y < y1 - g || y > y2 + g) return [null, null];
+  const near = (v, a, b, ia, ib) => Math.abs(v - a) <= Math.abs(v - b) ? (Math.abs(v - a) < g ? ia : null) : (Math.abs(v - b) < g ? ib : null);
+  return [near(x, x1, x2, 0, 2), near(y, y1, y2, 1, 3)];
+}
+function recDragTo([x, y]) {
+  let c;
+  if (recDrag.edges) {
+    c = recDrag.start.slice();
+    const [ex, ey] = recDrag.edges;
+    if (ex !== null) c[ex] = x;
+    if (ey !== null) c[ey] = y;
+  } else c = [recDrag.anchor[0], recDrag.anchor[1], x, y];
+  c = [Math.min(c[0], c[2]), Math.min(c[1], c[3]), Math.max(c[0], c[2]), Math.max(c[1], c[3])];
+  if (c[2] - c[0] < REC_MIN_PX || c[3] - c[1] < REC_MIN_PX) return;   // a tap, or too small: keep the last one
+  recCrop = c;
+  recEdited = true;
+  drawRecRect();
+}
+function recDown(event) {
+  if (!$("#recPic").classList.contains("editing") || !recView) return;
+  if (recIsEcho(event)) return;
+  event.preventDefault();
+  if (recDrag) return;   // a second finger, or a copy, while one drag runs
+  const t = event.touches ? event.changedTouches[0] : event;
+  const p = recPoint(t), [ex, ey] = recGrab(p);
+  recDrag = {id: event.touches ? t.identifier : "mouse", anchor: p,
+             edges: ex === null && ey === null ? null : [ex, ey], start: recCrop && recCrop.slice()};
+}
+function recMove(event) {
+  if (!recDrag || recIsEcho(event)) return;
+  const t = event.touches ? recTouch(event) : (recDrag.id === "mouse" ? event : null);
+  if (!t) return;
+  event.preventDefault();
+  recDragTo(recPoint(t));
+}
+function recUp(event) {
+  if (!recDrag || recIsEcho(event)) return;
+  const t = event.touches ? recTouch(event) : (recDrag.id === "mouse" ? event : null);
+  if (!t) return;
+  if (event.type !== "touchcancel") recDragTo(recPoint(t));
+  recDrag = null;
+}
+$("#recPic").addEventListener("touchstart", recDown, {passive: false});
+$("#recPic").addEventListener("mousedown", recDown);
+document.addEventListener("touchmove", recMove, {passive: false});
+document.addEventListener("mousemove", recMove);
+document.addEventListener("touchend", recUp);
+document.addEventListener("touchcancel", recUp);
+document.addEventListener("mouseup", recUp);
+onPress($("#recEdit"), () => setRecEdit(true));
+onPress($("#recReset"), () => { recCrop = rec.detection_crop || [0, 0, ...recView]; recEdited = "reset"; drawRecRect(); });
+function recGo() {
+  closeDialogs();
+  recordCmd("/record/start", recEdited === "reset" ? {crop: null} : recEdited ? {crop: recCrop} : {});
+}
+onPress($("#recGo"), recGo, 800);
+onPress($("#recGo2"), recGo, 800);
 setInterval(() => { if (admin || rec.recording) pollRecord(); }, 1000);
 
 // ---- admin: upload new pictures to Roboflow (kiosk.py runs roboflow_upload.py) ----

@@ -19,7 +19,8 @@ HTTP: the page at /, /stream (the page's image; /stream?view=clean is the camera
 touchscreen's front page), /pick for the robot (with camera_cal_id, a fingerprint of the camera
 calibration), and /point: POST {"px": [x, y]} gives that pixel's belt mm, GET returns the last one
 (the page's "Measure point", read by robot_calibration.py). Training pictures (frame_record.py, the
-touchscreen's admin mode): POST /record/start and /record/stop, GET /record for the state.
+touchscreen's admin mode): POST /record/start [{"crop": [x1, y1, x2, y2]}] and /record/stop, GET /record
+for the state and the offered crop, GET /snapshot for one undistorted view frame (JPEG) to draw it on.
 """
 
 from __future__ import annotations
@@ -98,6 +99,8 @@ _status = {
     "objects_total": 0,   # moving objects found since start (belt_tracker.promoted_total)
     # Detection crop in camera pixels, [x1, y1, x2, y2], or None for the full frame.
     "crop": None,
+    # Training pictures' rectangle (view pixels), set on the touchscreen; None = the detection crop.
+    "record_crop": None,
     "frame": None,
     "canvas": None,
     "manual_speed": None,
@@ -146,7 +149,7 @@ def prediction_fields(pred) -> tuple[float, float, float, float, float, str]:
     return float(pred.x), float(pred.y), float(pred.width), float(pred.height), float(pred.confidence), str(name)
 
 
-SAVED = ("crop", "manual_speed", "grid", "calibration", "lens", "pick_distance_mm", "pick_zero_px")
+SAVED = ("crop", "record_crop", "manual_speed", "grid", "calibration", "lens", "pick_distance_mm", "pick_zero_px")
 
 
 def load_settings() -> None:
@@ -163,14 +166,15 @@ def apply_settings(data: dict, save: bool = True) -> None:
     changes = {}
     if "confidence" in data:
         changes["confidence"] = min(0.95, max(0.05, float(data["confidence"])))
-    if "crop" in data:
-        crop = data["crop"]
-        if crop is not None:
-            crop = [int(v) for v in crop]
-            if len(crop) != 4:
-                raise ValueError("crop needs four numbers")
-            crop = [min(crop[0], crop[2]), min(crop[1], crop[3]), max(crop[0], crop[2]), max(crop[1], crop[3])]
-        changes["crop"] = crop
+    for key in ("crop", "record_crop"):
+        if key in data:
+            crop = data[key]
+            if crop is not None:
+                crop = [int(v) for v in crop]
+                if len(crop) != 4:
+                    raise ValueError("crop needs four numbers")
+                crop = [min(crop[0], crop[2]), min(crop[1], crop[3]), max(crop[0], crop[2]), max(crop[1], crop[3])]
+            changes[key] = crop
     if "manual_speed" in data:
         speed = data["manual_speed"]
         speed = None if speed in (None, "") else float(speed)
@@ -243,6 +247,28 @@ def measure_point(px) -> dict:
     with _lock:
         _status["point"] = point
     return point
+
+
+def record_crops() -> dict:
+    """GET /record's crop fields, view pixels: `record_crop` = what Record offers (the saved training
+    rectangle, else the detection crop, else the whole view), `detection_crop`, and `view` [w, h]."""
+    with _lock:
+        frame, saved, detection = _clean_frame, _status["record_crop"], _status["crop"]
+    if frame is None:
+        return {"record_crop": saved or detection, "detection_crop": detection, "view": None}
+    h, w = frame.shape[:2]
+    detection = clamp_crop(detection, w, h)
+    offered = clamp_crop(saved, w, h) or detection or (0, 0, w, h)
+    return {"record_crop": list(offered), "detection_crop": list(detection) if detection else None, "view": [w, h]}
+
+
+def start_recording(data: dict) -> dict:
+    """POST /record/start: `{"crop": [x1, y1, x2, y2]}` (view pixels) saves that as the training rectangle,
+    `{"crop": null}` goes back to the detection crop, no "crop" keeps the saved one. Returns the status."""
+    if "crop" in data:
+        apply_settings({"record_crop": data["crop"]})
+    crop = record_crops()["record_crop"]
+    return dict(_frames.start(crop), **record_crops())
 
 
 def clamp_crop(crop, width: int, height: int) -> tuple[int, int, int, int] | None:
@@ -839,7 +865,6 @@ def run_video(source: str, model_id: str, predict, title: str, note: str, camera
             continue
         if rotate180:
             full = cv2.rotate(full, cv2.ROTATE_180)
-        _frames.offer(full, stamp)
         frame, scale = view_of(full)
         captured = stamp - belt_tracker.CAMERA_LATENCY_S
         with _lock:
@@ -869,6 +894,7 @@ def run_video(source: str, model_id: str, predict, title: str, note: str, camera
         # The detector gets the full-resolution crop; with a lens calibration the full frame is
         # undistorted with the same lens scaled up (full_undistorter), so it matches the view.
         source_frame, k = (full_undistorter.apply(full), scale) if undistorter is not None else (full, scale)
+        _frames.offer(source_frame, stamp, k)
         hx1, hy1, hx2, hy2 = (int(round(v * k)) for v in (x1, y1, x2, y2))
         started = time.perf_counter()
         try:
@@ -1433,12 +1459,26 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path in ("/point", "/record"):
             if path == "/record":
-                body = json.dumps(_frames.status()).encode()
+                body = json.dumps(dict(_frames.status(), **record_crops())).encode()
             else:
                 with _lock:
                     body = json.dumps(_status["point"]).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/snapshot":
+            with _lock:
+                frame = _clean_frame
+            if frame is None:
+                self.send_error(503, "no camera frame yet")
+                return
+            body = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -1468,7 +1508,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = self.path.split("?", 1)[0]
         if path in ("/record/start", "/record/stop"):
-            body = json.dumps(_frames.start() if path == "/record/start" else _frames.stop()).encode()
+            length = int(self.headers.get("Content-Length", "0"))
+            try:
+                data = json.loads(self.rfile.read(length) or b"{}") if length else {}
+                result = start_recording(data) if path == "/record/start" else _frames.stop()
+            except (ValueError, TypeError) as exc:
+                result = dict(_frames.status(), message=f"Bad crop: {exc}")
+            body = json.dumps(result).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Access-Control-Allow-Origin", "*")

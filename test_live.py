@@ -77,6 +77,23 @@ class ApplySettingsTest(unittest.TestCase):
             live.apply_settings(old, save=False)
 
 
+class RecordCropsTest(unittest.TestCase):
+    def test_offers_the_saved_rectangle_else_the_detection_crop(self):
+        import numpy as np
+        old = (live._clean_frame, live._status["crop"], live._status["record_crop"])
+        try:
+            live._clean_frame = np.zeros((400, 640, 3), np.uint8)
+            live.apply_settings({"crop": [10, 20, 300, 380], "record_crop": None}, save=False)
+            self.assertEqual(live.record_crops(), {"record_crop": [10, 20, 300, 380], "detection_crop": [10, 20, 300, 380], "view": [640, 400]})
+            live.apply_settings({"record_crop": [500, 390, 100, 50]}, save=False)
+            self.assertEqual(live.record_crops()["record_crop"], [100, 50, 500, 390])
+            live.apply_settings({"crop": None, "record_crop": None}, save=False)
+            self.assertEqual(live.record_crops()["record_crop"], [0, 0, 640, 400])
+        finally:
+            live._clean_frame = old[0]
+            live.apply_settings({"crop": old[1], "record_crop": old[2]}, save=False)
+
+
 class MaskOutlineTest(unittest.TestCase):
     def test_largest_blob_becomes_the_polygon_and_gives_the_angle(self):
         import cv2

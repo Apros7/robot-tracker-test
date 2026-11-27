@@ -39,6 +39,25 @@ class FrameRecorderTest(unittest.TestCase):
         self.rec.offer(self.frame, 200.0)
         self.assertEqual(len(wait_written(folder, 4, timeout=0.3)), 3)
 
+    def test_saves_only_the_crop_scaled_to_the_full_frame(self):
+        import cv2, json
+        frame = np.zeros((80, 160, 3), np.uint8)
+        frame[20:60, 40:120] = 255   # view crop [20, 10, 60, 30] at scale 2
+        folder = self.tmp / self.rec.start([20, 10, 60, 30])["folder"]
+        self.assertEqual(json.loads((folder / "crop.json").read_text()), {"crop_view_px": [20, 10, 60, 30]})
+        self.assertEqual(self.rec.status()["crop"], [20, 10, 60, 30])
+        self.rec.offer(frame, 100.0, 2.0)
+        (path,) = wait_written(folder, 1)
+        time.sleep(0.1)
+        picture = cv2.imread(str(path))
+        self.assertEqual(picture.shape[:2], (40, 80))
+        self.assertGreater(picture.min(), 200)
+
+    def test_cut_keeps_the_crop_inside_the_frame(self):
+        frame = np.zeros((40, 60, 3), np.uint8)
+        self.assertEqual(frame_record.cut(frame, [-5, 10, 100, 30]).shape[:2], (20, 60))
+        self.assertIs(frame_record.cut(frame, None), frame)
+
     def test_refuses_to_start_on_a_full_disk(self):
         rec = frame_record.FrameRecorder(self.tmp, min_free_gb=1e9)
         status = rec.start()
