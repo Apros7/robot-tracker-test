@@ -364,8 +364,8 @@ def reset_height(c, cal):
     pos = {"x": x, "y": y, "z": finger_start_z(z), "w": 0.0}
     travel(c, pos)
     print(f"\nBelt middle at Z{pos['z']:.1f}, {pos['z'] - z:.0f} mm above the old height Z{z:.1f}. Jog z down until the fingertips just touch the belt.")
-    print(f"  (lowest: Z{z - FINGER_BELOW_MM:.1f}, {FINGER_BELOW_MM:.0f} mm below the old height; lower than that: python3 robot_calibration.py)")
-    q = jog_axes(c, pos, "z", z_min=z - FINGER_BELOW_MM)
+    print(f"  (lowest: Z{ctl.Z_MIN:.1f})")
+    q = jog_axes(c, pos, "z", z_min=ctl.Z_MIN)
     dz = q["z"] - z
     cal.shift_z(dz)
     cal.save()
