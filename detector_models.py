@@ -65,6 +65,29 @@ def normalize_preprocess(cfg) -> dict:
     return {"mode": "tile2x1", "overlap": round(overlap, 4)}
 
 
+OPTIMIZE_DTYPES = ("float16", "bfloat16", "float32")
+OPTIMIZE_BACKENDS = (None, "cudagraph", "torchscript", "inductor")
+
+
+def normalize_optimize(cfg) -> dict | None:
+    """Validate robot.json's optional optimize block for RFDETR.inference() (None = eager PyTorch)."""
+    if cfg is None or cfg is False:
+        return None
+    if cfg is True:
+        return {"dtype": "float16", "compile": True, "backend": None}
+    if not isinstance(cfg, dict):
+        raise ValueError(f"optimize must be a bool or dict, got {type(cfg).__name__}")
+    dtype = str(cfg.get("dtype") or "float16").lower()
+    if dtype not in OPTIMIZE_DTYPES:
+        raise ValueError(f"optimize dtype must be one of {', '.join(OPTIMIZE_DTYPES)} (got {dtype!r})")
+    backend = cfg.get("backend")
+    if backend is not None:
+        backend = str(backend).lower()
+    if backend not in OPTIMIZE_BACKENDS:
+        raise ValueError(f"unknown optimize backend {backend!r}")
+    return {"dtype": dtype, "compile": bool(cfg.get("compile", True)), "backend": backend}
+
+
 def read(folder: Path) -> dict:
     """The model in `folder`: name, path, model_type, cls (rfdetr class name), seg, classes,
     resolution (None = the class default), rotate, confidence, sam. ValueError when it isn't usable."""
@@ -94,6 +117,7 @@ def read(folder: Path) -> dict:
         "confidence": float(robot.get("confidence", DEFAULT_CONFIDENCE[seg])),
         "sam": bool(robot.get("sam", True)) and not seg,
         "preprocess": normalize_preprocess(robot.get("preprocess")),
+        "optimize": normalize_optimize(robot.get("optimize")),
         "modified": (folder / "weights.pth").stat().st_mtime,
     }
 

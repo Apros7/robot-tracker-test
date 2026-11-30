@@ -82,6 +82,16 @@ class PreprocessTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             dm.read(make_model(root, "bad", robot={"preprocess": {"mode": "bogus"}}))
 
+    def test_reads_optimize_options(self):
+        root = Path(tempfile.mkdtemp())
+        self.assertIsNone(dm.read(make_model(root, "o0"))["optimize"])
+        self.assertEqual(dm.read(make_model(root, "o1", robot={"optimize": True}))["optimize"],
+                         {"dtype": "float16", "compile": True, "backend": None})
+        self.assertEqual(dm.read(make_model(root, "o2", robot={"optimize": {"dtype": "float16", "compile": True, "backend": "cudagraph"}}))["optimize"],
+                         {"dtype": "float16", "compile": True, "backend": "cudagraph"})
+        with self.assertRaises(ValueError):
+            dm.read(make_model(root, "obad", robot={"optimize": {"dtype": "int4"}}))
+
     def test_letterbox_and_tile2x1_mask_roundtrip(self):
         import live
         img = np.full((100, 200, 3), 70, np.uint8)

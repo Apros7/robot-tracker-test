@@ -788,6 +788,22 @@ def load_model(model: dict, sam: bool | None = None):
     if model["resolution"]:
         kwargs["resolution"] = model["resolution"]
     net = getattr(rfdetr, model["cls"])(**kwargs)
+    runner = net
+    opt = model.get("optimize")
+    if opt and torch_device() == "cuda" and hasattr(net, "inference"):
+        bs = 2 if preprocess.get("mode") == "tile2x1" else 1
+        inf_kw = {"compile": bool(opt.get("compile", True)), "batch_size": bs, "dtype": opt.get("dtype", "float16")}
+        if opt.get("backend"):
+            inf_kw["compile_backend"] = opt["backend"]
+        try:
+            runner = net.inference(**inf_kw)
+            net = None
+            import torch
+            torch.cuda.empty_cache()
+            print(f"model {model['name']}: optimized ({inf_kw['dtype']}, compile={inf_kw['compile']}, batch={bs})", flush=True)
+        except Exception as exc:
+            print(f"model {model['name']}: optimize failed ({exc}), falling back to eager", flush=True)
+            runner = net
     use_sam = model["sam"] if sam is None else (sam and not seg)
     outline = load_sam() if use_sam else None
 
@@ -795,7 +811,7 @@ def load_model(model: dict, sam: bool | None = None):
         height, width = frame.shape[:2]
         turned = cv2.rotate(frame, TURNS[rotate]) if rotate else frame
         rgb = turned[:, :, ::-1].copy()  # model wants RGB
-        raw = run_rfdetr_preprocessed(net, rgb, confidence, seg, preprocess)
+        raw = run_rfdetr_preprocessed(runner, rgb, confidence, seg, preprocess)
         preds = []
         for item in raw:
             x1, y1, x2, y2 = item["xyxy"]
