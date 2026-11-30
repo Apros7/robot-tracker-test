@@ -82,6 +82,8 @@ CAMERA_ROTATE = 180
 CAMERA_FOCUS = 20
 
 _lock = threading.Lock()
+_frame_cond = threading.Condition(_lock)
+_frame_seq = 0
 _jpeg: bytes | None = None
 _jpeg_clean: bytes | None = None   # /stream?view=clean (clean_view), None while a placeholder shows
 _status = {
@@ -420,13 +422,15 @@ def encode(image: np.ndarray) -> bytes:
 
 def publish(image: np.ndarray, clean: np.ndarray | None = None, **status) -> None:
     """New page image (and the clean view for /stream?view=clean; None = the same image, e.g. a placeholder)."""
-    global _jpeg, _jpeg_clean
+    global _jpeg, _jpeg_clean, _frame_seq
     payload = encode(image)
     clean_payload = encode(clean) if clean is not None else None
-    with _lock:
+    with _frame_cond:
         _jpeg = payload
         _jpeg_clean = clean_payload
+        _frame_seq += 1
         _status.update(status)
+        _frame_cond.notify_all()
 
 
 CLEAN_LINE = (255, 255, 255)   # clean view: outline colour (BGR) and width; white reads best on the blue belt
@@ -820,20 +824,35 @@ def load_model(model: dict, sam: bool | None = None):
     use_sam = model["sam"] if sam is None else (sam and not seg)
     outline = load_sam() if use_sam else None
 
+    res_eff = int(model.get("resolution") or 312)
+    det_max_side = int(res_eff * (2.5 if preprocess.get("mode") == "tile2x1" else 1.5))
+    det_max_side = max(640, det_max_side)
+
     def predict(frame: np.ndarray, confidence: float) -> list[dict]:
         height, width = frame.shape[:2]
         turned = cv2.rotate(frame, TURNS[rotate]) if rotate else frame
-        rgb = turned[:, :, ::-1].copy()  # model wants RGB
+        th, tw = turned.shape[:2]
+        det_scale = 1.0
+        if seg and not use_sam and max(th, tw) > det_max_side:
+            det_scale = det_max_side / float(max(th, tw))
+            turned = cv2.resize(turned, (max(1, int(round(tw * det_scale))), max(1, int(round(th * det_scale)))),
+                                interpolation=cv2.INTER_AREA)
+        rgb = cv2.cvtColor(turned, cv2.COLOR_BGR2RGB)
         raw = run_rfdetr_preprocessed(runner, rgb, confidence, seg, preprocess)
+        inv = 1.0 / det_scale
         preds = []
         for item in raw:
             x1, y1, x2, y2 = item["xyxy"]
             conf, c, mask = item["score"], item["class_id"], item["mask"]
             poly = None if mask is None else mask_outline(mask)
             if poly is not None:
+                if det_scale != 1.0:
+                    poly = poly * inv
                 poly = unrotate_points(poly, rotate, width, height)
                 (bx1, by1), (bx2, by2) = poly.min(0), poly.max(0)
             else:
+                if det_scale != 1.0:
+                    x1, y1, x2, y2 = x1 * inv, y1 * inv, x2 * inv, y2 * inv
                 corners = unrotate_points(np.array([[x1, y1], [x2, y2]], np.float32), rotate, width, height)
                 (bx1, by1), (bx2, by2) = corners.min(0), corners.max(0)
             preds.append({"x": float(bx1 + bx2) / 2, "y": float(by1 + by2) / 2,
@@ -1678,17 +1697,23 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
+            last_seq = -1
             try:
                 while True:
-                    with _lock:
+                    with _frame_cond:
+                        _frame_cond.wait_for(
+                            lambda: _frame_seq != last_seq and ((_jpeg_clean or _jpeg) if clean_view_wanted else _jpeg) is not None,
+                            timeout=1.0,
+                        )
+                        if _frame_seq == last_seq:
+                            continue
+                        last_seq = _frame_seq
                         frame = (_jpeg_clean or _jpeg) if clean_view_wanted else _jpeg
                     if frame is None:
-                        time.sleep(0.05)
                         continue
                     chunk = b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + frame + b"\r\n"
                     self.wfile.write(chunk)
                     self.wfile.flush()
-                    time.sleep(0.03)
             except (BrokenPipeError, ConnectionResetError):
                 return
         self.send_error(404)
