@@ -342,5 +342,82 @@ class ReconnectTest(unittest.TestCase):
             self.assertEqual(states[-1]["msg"], "Homed")
 
 
+class BeltOverrideTest(unittest.TestCase):
+    def _make_cal(self, path, z=-832.0):
+        cal = robot_panel.rc.RobotCal(
+            860.8, [87.0, -133.0],
+            [(0.0, z), (110.1, z), (220.2, z)],
+            touches=[
+                {"name": "outer edge", "robot": [0.0, 87.0, z]},
+                {"name": "inner edge", "robot": [0.0, -133.0, z]},
+                {"name": "middle", "robot": [0.0, -23.0, z]},
+            ],
+        )
+        cal.save(path)
+        return cal
+
+    def test_belt_override_allows_jog_below_floor_and_custom_step(self):
+        c = FakeController()
+        c.pos = (0.0, 0.0, -827.0)
+        states = []
+        p = robot_panel.Panel(states.append)
+        p.c, p.floor_z, p.belt_z = c, -827.0, -832.0
+        with mock.patch.object(robot_panel.robot_stop, "find_runs", return_value=[]):
+            # Normal jog refused at -827
+            p.submit({"cmd": "jog", "axis": "z", "dir": -1})
+            s = wait_for(states, lambda s: "lowest jog" in s["msg"])
+            self.assertIn("-827", s["msg"])
+            # Enable override: can jog down 10 mm and 1 mm
+            p.submit({"cmd": "belt_override", "enabled": True})
+            wait_for(states, lambda s: s["belt_override"] is True)
+            p.submit({"cmd": "jog", "axis": "z", "dir": -1, "step": 10})
+            wait_for(states, lambda s: s["pos"] == [0.0, 0.0, -837.0])
+            p.submit({"cmd": "jog", "axis": "z", "dir": -1, "step": 1})
+            wait_for(states, lambda s: s["pos"] == [0.0, 0.0, -838.0])
+            # Still refuses below ctl.Z_MIN
+            c.pos = (0.0, 0.0, ctl.Z_MIN)
+            p.submit({"cmd": "jog", "axis": "z", "dir": -1, "step": 1})
+            s = wait_for(states, lambda s: "lowest allowed" in s["msg"])
+            self.assertIn(str(int(ctl.Z_MIN)), s["msg"])
+            # Cancel override restores floor
+            p.submit({"cmd": "belt_override", "enabled": False})
+            wait_for(states, lambda s: s["belt_override"] is False)
+            c.pos = (0.0, 0.0, -827.0)
+            p.submit({"cmd": "jog", "axis": "z", "dir": -1})
+            wait_for(states, lambda s: "lowest jog" in s["msg"])
+
+    def test_set_belt_updates_cal_lifts_and_restores_limit(self):
+        with tempfile.TemporaryDirectory() as d:
+            cal_path = Path(d) / "robot_cal.json"
+            self._make_cal(cal_path, z=-832.0)
+            with mock.patch.object(robot_panel.rc, "CAL_FILE", cal_path),                     mock.patch.object(robot_panel.robot_stop, "find_runs", return_value=[]):
+                c = FakeController()
+                c.pos = (0.0, -23.0, -862.0)
+                states = []
+                p = robot_panel.Panel(states.append)
+                p.c = c
+                # Refused without override
+                p.submit({"cmd": "set_belt"})
+                wait_for(states, lambda s: "Override belt limit" in s["msg"])
+                # Enable override, save new belt height at Z -862
+                p.submit({"cmd": "belt_override", "enabled": True})
+                wait_for(states, lambda s: s["belt_override"] is True)
+                p.submit({"cmd": "set_belt"})
+                s = wait_for(states, lambda s: "Belt saved at Z -862.0" in s["msg"])
+                self.assertFalse(s["belt_override"])
+                self.assertEqual(s["belt_z"], -862.0)
+                self.assertEqual(s["floor_z"], -857.0)
+                self.assertEqual(s["pos"], [0.0, -23.0, -857.0])
+                # Saved file has shifted z_profile and touches
+                saved = robot_panel.rc.RobotCal.load(cal_path)
+                self.assertEqual([z for _, z in saved.z_profile], [-862.0, -862.0, -862.0])
+                self.assertEqual([t["robot"][2] for t in saved.touches], [-862.0, -862.0, -862.0])
+                # New floor is immediately enforced on subsequent jog down
+                p.submit({"cmd": "jog", "axis": "z", "dir": -1, "step": 1})
+                s = wait_for(states, lambda s: "lowest jog is Z -857" in s["msg"])
+                self.assertIn("-857", s["msg"])
+
+
 if __name__ == "__main__":
     unittest.main()
+

@@ -70,6 +70,8 @@ def jog_target(pos, axis, sign, floor_z=None, step=JOG_STEP_MM):
         return None, "already at the top"
     if floor_z is not None and new[2] < floor_z - 1e-6:
         return None, f"lowest jog is Z {floor_z:.0f} ({JOG_FLOOR_MM:.0f} mm above the belt)"
+    if new[2] < ctl.Z_MIN - 1e-6:
+        return None, f"lowest allowed Z is {ctl.Z_MIN:.0f}"
     if not ctl.reachable(*new):
         return None, f"outside the working space (radius {ctl.max_radius(new[2]):.0f} at Z {new[2]:.0f})"
     return new, None
@@ -105,7 +107,10 @@ class Panel:
         self.jobs = queue.Queue()
         self.c = None
         self.accel_changed = False   # a jog set A: M502 before anyone else uses the robot
+        self.belt_z = None    # highest belt touch in robot_cal.json
         self.floor_z = None   # lowest jog Z; None without robot_cal.json (jogging off)
+        self.belt_override = False   # admin override: allow jogging down to ctl.Z_MIN to set a new belt height
+        self._load_floor()
         self.proc = self.master = None
         self.lines, self.pending = [], ""
         self.height_mode = False
@@ -159,6 +164,9 @@ class Panel:
             "pos": None if self.c is None or self.c.pos is None else [round(v, 1) for v in self.c.pos],
             "busy": self.busy, "msg": self.msg, "running": self.running(),
             "height_mode": self.height_mode, "lines": self.lines[-OUTPUT_LINES:],
+            "belt_override": self.belt_override,
+            "belt_z": self.belt_z,
+            "floor_z": None if self.floor_z is None else round(self.floor_z, 1),
         })
 
     def _worker(self):
@@ -167,6 +175,7 @@ class Panel:
                 cmd = self.jobs.get(timeout=5)
             except queue.Empty:
                 if self.c is not None and time.time() - self.last_used > IDLE_RELEASE_S:
+                    self.belt_override = False
                     ok = self._release()
                     self._send(msg="Robot port released (idle): Home before jogging" if ok else
                                "! robot didn't confirm its acceleration reset (M502): power-cycle it before belt_pick")
@@ -174,7 +183,8 @@ class Panel:
             self.last_used = time.time()
             try:
                 {"home": self._home, "jog": self._jog, "start": self._start, "grip": self._grip,
-                 "poweroff": self._poweroff}[cmd["cmd"]](cmd)
+                 "poweroff": self._poweroff, "belt_override": self._belt_override,
+                 "set_belt": self._set_belt}[cmd["cmd"]](cmd)
             except KeyError:
                 self._send(msg=f"unknown command {cmd.get('cmd')}")
             except BaseException as e:   # find_devices raises SystemExit when the robot isn't found
@@ -217,15 +227,21 @@ class Panel:
                     continue
                 raise RuntimeError(str(e)) from None
 
+    def _load_floor(self):
+        cal = rc.RobotCal.load()
+        if cal is None:
+            self.belt_z = None
+            self.floor_z = None
+        else:
+            top = max(z for _, z in cal.z_profile)
+            self.belt_z = round(top, 1)
+            self.floor_z = top + JOG_FLOOR_MM
+
     def _connect(self):
         att, conv = PANEL_ATTACHMENT(), ctl.Conveyor()
         robot = ctl.find_devices(att, conv)
         self.c = ctl.Controller(robot, att, conv)
-        cal = rc.RobotCal.load()
-        if cal is None:
-            self.floor_z = None
-        else:
-            self.floor_z = max(z for _, z in cal.z_profile) + JOG_FLOOR_MM
+        self._load_floor()
 
     def _release(self):
         """Gripper off, conveyor stop, acceleration back (M502), close the ports.
@@ -264,9 +280,16 @@ class Panel:
         self._drop_dead()
         if self.c is None or self.c.pos is None:
             return self._send(msg="Home the robot first")
-        if self.floor_z is None:
+        if not self.belt_override and self.floor_z is None:
             return self._send(msg=f"no {rc.CAL_FILE.name}: jogging off (belt height unknown)")
-        target, why = jog_target(self.c.pos, cmd["axis"], 1 if cmd["dir"] > 0 else -1, self.floor_z)
+        try:
+            step = float(cmd.get("step", JOG_STEP_MM))
+        except (TypeError, ValueError):
+            step = JOG_STEP_MM
+        if not (0.5 <= step <= 20.0):
+            step = JOG_STEP_MM
+        floor = None if self.belt_override else self.floor_z
+        target, why = jog_target(self.c.pos, cmd["axis"], 1 if cmd["dir"] > 0 else -1, floor, step=step)
         if target is None:
             return self._send(msg=f"Not moved: {why}")
         x, y, z = target
@@ -294,6 +317,47 @@ class Panel:
         (self.c.att.grab if cmd.get("close") else self.c.att.release)()
         self._send(busy=None, msg="Gripper closed" if cmd.get("close") else "Gripper open")
 
+    def _belt_override(self, cmd):
+        enabled = bool(cmd.get("enabled"))
+        if enabled and (self.running() or self._others()):
+            return self._send(msg=f"{'belt_pick.py' if self.running() else self._others()} is running: STOP it first")
+        self.belt_override = enabled
+        msg = (f"Belt limit off: Z can jog down to Z {ctl.Z_MIN:.0f}. Move slowly and tap Set belt here."
+               if enabled else "Belt limit restored")
+        self._send(msg=msg)
+
+    def _set_belt(self, _cmd):
+        if self.running() or self._others():
+            return self._send(msg=f"{'belt_pick.py' if self.running() else self._others()} is running: STOP it first")
+        self._drop_dead()
+        if self.c is None or self.c.pos is None:
+            return self._send(msg="Home the robot first")
+        if not self.belt_override:
+            return self._send(msg="Enable Override belt limit first")
+        cal = rc.RobotCal.load()
+        if cal is None:
+            return self._send(msg=f"no {rc.CAL_FILE.name}: run robot_calibration.py first")
+        x, y, z = self.c.pos
+        dz = z - cal.z_at(x, y)
+        cal.shift_z(dz)
+        cal.save()
+        self._load_floor()
+        self.belt_override = False
+        lift_z = min(ctl.HOME_POS[2], z + JOG_FLOOR_MM)
+        lifted = ""
+        if lift_z > z + 1e-6 and ctl.reachable(x, y, lift_z):
+            self.accel_changed = True
+            try:
+                ok, _ = self.c.robot_cmd(f"G01 X{x:.1f} Y{y:.1f} Z{lift_z:.1f} F{JOG_FEED} A{JOG_ACCEL}")
+                if ok:
+                    self.c.pos = (x, y, lift_z)
+                    lifted = f" · lifted {lift_z - z:.0f} mm"
+            except OSError as e:
+                self.accel_changed = False
+                self._release()
+                return self._send(msg=f"Belt saved at Z {z:.1f} ({dz:+.1f} mm), but robot USB disconnected ({e})")
+        self._send(msg=f"Belt saved at Z {z:.1f} ({dz:+.1f} mm · lowest jog Z {self.floor_z:.0f}){lifted}")
+
     def _start(self, cmd):
         if self.running():
             return self._send(msg="belt_pick.py is already running")
@@ -301,6 +365,7 @@ class Panel:
             return self._send(msg=f"{self._others()} is running (terminal?): STOP it first")
         if self.accel_changed and self.c is None:   # an earlier M502 failed: try again
             self._connect()
+        self.belt_override = False
         if not self._release():   # belt_pick needs the robot and Uno ports
             return self._send(msg="! robot didn't confirm its acceleration reset (M502): power-cycle it before Start")
         answers = Answers(bool(cmd.get("swapped")), max(0, min(100, int(cmd.get("belt", 0)))))
@@ -318,6 +383,7 @@ class Panel:
     def _poweroff(self, _cmd):
         if self.running() or self._others():
             return self._send(msg=f"! {'belt_pick.py' if self.running() else self._others()} is running: STOP it before turning off")
+        self.belt_override = False
         self._send(busy="Turning off", msg="")
         try:   # a recording's last pictures are written by live.py's writer thread; give it a moment
             urllib.request.urlopen(urllib.request.Request(LIVE + "/record/stop", method="POST", data=b""), timeout=2).read()
@@ -349,6 +415,7 @@ class Panel:
         os.close(master)
         if self.stats:
             self.stats.end_run(code)
+        self._load_floor()
         self._send(height_mode=False, msg=self.msg if self.msg.startswith("!") else f"belt_pick.py ended (exit {code})")
 
     def _feed(self, text, answers, master):
