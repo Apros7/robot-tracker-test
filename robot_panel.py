@@ -186,19 +186,36 @@ class Panel:
         runs = [r for r in robot_stop.find_runs() if not (self.proc and r["pid"] == self.proc.pid)]
         return ", ".join(r["script"] for r in runs) or None
 
+    def _drop_dead(self):
+        """If the robot's USB port vanished (e.g. ttyACM0 -> ttyACM1), close the stale handle cleanly."""
+        if self.c is not None and not ctl.serial_alive(self.c.robot):
+            print("  ! robot USB port disconnected: releasing stale handle", flush=True)
+            self.accel_changed = False
+            self._release()
+
     def _home(self, _cmd):
         if self.running() or self._others():
             return self._send(msg=f"{'belt_pick.py' if self.running() else self._others()} is running: STOP it first")
-        if self.c is None:
-            self._send(busy="Connecting to the robot", msg="")
-            self._connect()
-        self._send(busy="Homing (G28)", msg="")
-        try:
-            self.c.reference()
-        except SystemExit as e:
-            self._release()
-            raise RuntimeError(str(e)) from None
-        self._send(busy=None, msg="Homed")
+        self._drop_dead()
+        for attempt in (1, 2):
+            if self.c is None:
+                self._send(busy="Connecting to the robot", msg="")
+                self._connect()
+            self._send(busy="Homing (G28)", msg="")
+            try:
+                self.c.reference()
+                self._send(busy=None, msg="Homed")
+                return
+            except (SystemExit, OSError, Exception) as e:
+                dead = self.c is None or not ctl.serial_alive(self.c.robot) or isinstance(e, OSError)
+                if dead:
+                    self.accel_changed = False
+                self._release()
+                if attempt == 1 and dead:
+                    print(f"  ! home lost USB port ({e}); reconnecting once...", flush=True)
+                    time.sleep(0.5)
+                    continue
+                raise RuntimeError(str(e)) from None
 
     def _connect(self):
         att, conv = PANEL_ATTACHMENT(), ctl.Conveyor()
@@ -218,9 +235,17 @@ class Panel:
             return True
         restored = True
         if self.accel_changed:
-            restored, reply = c.robot_cmd("M502", timeout=M502_TIMEOUT_S, done=M502_DONE)
-            print(f"  M502 (saved motion settings back): {'Ok' if restored else 'NO OK'} {reply}", flush=True)
-            self.accel_changed = not restored
+            if not ctl.serial_alive(c.robot):
+                restored, self.accel_changed = False, False
+                print("  M502 skipped: robot USB port already disconnected", flush=True)
+            else:
+                try:
+                    restored, reply = c.robot_cmd("M502", timeout=M502_TIMEOUT_S, done=M502_DONE)
+                    print(f"  M502 (saved motion settings back): {'Ok' if restored else 'NO OK'} {reply}", flush=True)
+                except OSError as e:
+                    restored = False
+                    print(f"  M502 failed ({e})", flush=True)
+                self.accel_changed = not restored
         for name, f in (("conveyor stop", lambda: c.conv.set(0) if c.conv.ser else None), ("gripper off", c.att.off), ("valve line", c.att.close)):
             try:
                 f()
@@ -236,6 +261,7 @@ class Panel:
     def _jog(self, cmd):
         if self.running():
             return self._send(msg="belt_pick.py is running: STOP it first")
+        self._drop_dead()
         if self.c is None or self.c.pos is None:
             return self._send(msg="Home the robot first")
         if self.floor_z is None:
@@ -245,7 +271,12 @@ class Panel:
             return self._send(msg=f"Not moved: {why}")
         x, y, z = target
         self.accel_changed = True
-        ok, reply = self.c.robot_cmd(f"G01 X{x:.1f} Y{y:.1f} Z{z:.1f} F{JOG_FEED} A{JOG_ACCEL}")
+        try:
+            ok, reply = self.c.robot_cmd(f"G01 X{x:.1f} Y{y:.1f} Z{z:.1f} F{JOG_FEED} A{JOG_ACCEL}")
+        except OSError as e:
+            self.accel_changed = False
+            self._release()
+            return self._send(msg=f"! robot USB disconnected ({e}): Home again")
         if not ok:
             self.c.pos = None
             return self._send(msg=f"! robot refused ({' '.join(reply) or 'no Ok'}): Home again")
@@ -256,6 +287,7 @@ class Panel:
         """cmd["close"] True closes the gripper, False opens it."""
         if self.running() or self._others():
             return self._send(msg="belt_pick.py is running: STOP it first")
+        self._drop_dead()
         if self.c is None:
             self._send(busy="Connecting to the robot", msg="")
             self._connect()

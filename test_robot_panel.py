@@ -299,5 +299,48 @@ class LockTest(unittest.TestCase):
             block.set()
 
 
+
+class ReconnectTest(unittest.TestCase):
+    def test_home_reconnects_after_usb_disconnect(self):
+        states = []
+        p = robot_panel.Panel(states.append)
+        connects = []
+        alive = [True]
+
+        class FakeRobot:
+            is_open = True
+            port = None
+            def close(self): self.is_open = False
+
+        class FakeCtrl:
+            def __init__(self, idx):
+                self.idx = idx
+                self.robot = FakeRobot()
+                self.att = mock.MagicMock(ser=None)
+                self.conv = mock.MagicMock(ser=None)
+                self.pos = None
+                self.at_home = False
+            def reference(self):
+                if not alive[0]:
+                    raise OSError("robot USB serial port disconnected")
+                self.pos = ctl.HOME_POS
+                self.at_home = True
+
+        def fake_connect():
+            c = FakeCtrl(len(connects) + 1)
+            connects.append(c)
+            p.c = c
+            alive[0] = True
+
+        with mock.patch.object(p, "_connect", side_effect=fake_connect),                 mock.patch.object(robot_panel.ctl, "serial_alive", side_effect=lambda ser: alive[0]):
+            p._home({"cmd": "home"})
+            self.assertEqual(len(connects), 1)
+            # Simulate USB reset (port deleted) between two Homes
+            alive[0] = False
+            p._home({"cmd": "home"})
+            self.assertEqual(len(connects), 2)
+            self.assertEqual(states[-1]["msg"], "Homed")
+
+
 if __name__ == "__main__":
     unittest.main()

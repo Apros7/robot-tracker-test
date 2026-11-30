@@ -596,6 +596,24 @@ def find_devices(att, conv):
 
 # =================== robot + controller ===================
 
+def serial_alive(ser) -> bool:
+    """True when `ser` is still backed by a live OS device (catches USB disconnect / deleted ttyACM)."""
+    if not isinstance(ser, serial.Serial):
+        return True
+    if not getattr(ser, "is_open", True):
+        return False
+    try:
+        fd = ser.fileno()
+        if isinstance(fd, int) and fd >= 0 and os.fstat(fd).st_nlink == 0:
+            return False
+    except (OSError, ValueError):
+        return False
+    port = getattr(ser, "port", None)
+    if isinstance(port, str) and port.startswith("/dev/") and not os.path.exists(port):
+        return False
+    return True
+
+
 class Controller:
     def __init__(self, robot_ser, att, conv, feed=FEED):
         self.robot = robot_ser
@@ -613,6 +631,8 @@ class Controller:
         """Send cmd and wait for its Ok. Returns (ok, other reply lines). A reply line starting with
         one of `done` (lowercase) also counts as Ok."""
         with self.robot_lock:
+            if not serial_alive(self.robot):
+                raise OSError("robot USB serial port disconnected")
             self.robot.reset_input_buffer()
             self.robot.write((cmd + "\n").encode())
             lines = []
@@ -620,6 +640,8 @@ class Controller:
             while time.time() < end:
                 line = self.robot.readline().decode(errors="ignore").strip()
                 if not line:
+                    if not serial_alive(self.robot):
+                        raise OSError("robot USB serial port disconnected")
                     continue
                 if line.lower().startswith(("ok",) + tuple(done)):
                     return True, lines + ([line] if not line.lower().startswith("ok") else [])
