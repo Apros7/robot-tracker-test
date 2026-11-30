@@ -38,6 +38,7 @@ from pathlib import Path
 import belt_tracker
 import calibration
 import frame_record
+import robot_calibration
 import cv2
 import numpy as np
 
@@ -86,6 +87,8 @@ _frame_cond = threading.Condition(_lock)
 _frame_seq = 0
 _jpeg: bytes | None = None
 _jpeg_clean: bytes | None = None   # /stream?view=clean (clean_view), None while a placeholder shows
+_robot_pose: dict | None = None    # coordinate check overlay from robot_panel.py (POST /robot_pose)
+_robot_cal_cache: tuple[float | None, robot_calibration.RobotCal | None] = (None, None)
 _status = {
     "ready": False,
     "message": "Starting",
@@ -1006,6 +1009,253 @@ def calibrate(data: dict) -> str:
     raise ValueError(f"unknown calibration action {action!r}")
 
 
+
+def _load_robot_cal() -> robot_calibration.RobotCal | None:
+    """Cached RobotCal that reloads automatically whenever robot_cal.json changes."""
+    global _robot_cal_cache
+    path = robot_calibration.CAL_FILE
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        _robot_cal_cache = (None, None)
+        return None
+    if _robot_cal_cache[0] == mtime and _robot_cal_cache[1] is not None:
+        return _robot_cal_cache[1]
+    cal = robot_calibration.RobotCal.load(path)
+    _robot_cal_cache = (mtime, cal)
+    return cal
+
+
+def _screen_dir(v: np.ndarray) -> str:
+    du, dv = float(v[0]), float(v[1])
+    if abs(du) >= abs(dv):
+        return "RIGHT" if du >= 0 else "LEFT"
+    return "DOWN" if dv >= 0 else "UP"
+
+
+def robot_pose_geometry(pose: dict, width: int, height: int, cal: robot_calibration.RobotCal | None = None) -> dict:
+    """Map a robot pose/jog into camera pixels and axis directions using robot_cal.json + belt homography."""
+    cal = cal if cal is not None else _load_robot_cal()
+    out: dict = {"has_cal": cal is not None, "active": bool(pose and pose.get("active"))}
+    if cal is None or not pose:
+        return out
+    bc = belt_tracker.to_belt_mm([[width / 2.0, height / 2.0]])[0]
+    rc_xy = cal.to_robot(float(bc[0]), float(bc[1]))
+    p_c = belt_tracker.to_pixels([cal.to_belt(float(rc_xy[0]), float(rc_xy[1]))])[0]
+    p_xp = belt_tracker.to_pixels([cal.to_belt(float(rc_xy[0]) + 50.0, float(rc_xy[1]))])[0]
+    p_yp = belt_tracker.to_pixels([cal.to_belt(float(rc_xy[0]), float(rc_xy[1]) + 50.0)])[0]
+    vx = p_xp - p_c
+    vy = p_yp - p_c
+    nx = float(np.hypot(*vx))
+    ny = float(np.hypot(*vy))
+    ux = (vx / nx) if nx >= 1e-3 else np.array([1.0, 0.0], np.float32)
+    uy = (vy / ny) if ny >= 1e-3 else np.array([0.0, -1.0], np.float32)
+    out["ux"] = [float(ux[0]), float(ux[1])]
+    out["uy"] = [float(uy[0]), float(uy[1])]
+
+    pos = pose.get("pos")
+    if pos is not None:
+        rx, ry, rz = float(pos[0]), float(pos[1]), float(pos[2])
+        belt = cal.to_belt(rx, ry)
+        px = belt_tracker.to_pixels([belt])[0]
+        out["belt"] = [round(float(belt[0]), 1), round(float(belt[1]), 1)]
+        out["px"] = [round(float(px[0]), 1), round(float(px[1]), 1)]
+        out["on_frame"] = bool(8 <= px[0] <= width - 8 and 48 <= px[1] <= height - 8)
+    from_pos = pose.get("from_pos")
+    if from_pos is not None:
+        f_belt = cal.to_belt(float(from_pos[0]), float(from_pos[1]))
+        f_px = belt_tracker.to_pixels([f_belt])[0]
+        out["from_px"] = [round(float(f_px[0]), 1), round(float(f_px[1]), 1)]
+        out["from_on_frame"] = bool(8 <= f_px[0] <= width - 8 and 48 <= f_px[1] <= height - 8)
+
+    axis, direction = pose.get("axis"), pose.get("dir")
+    if axis in ("x", "y", "z") and direction in (-1, 1):
+        out["axis_label"] = f"{axis.upper()}{'+' if direction > 0 else '-'}"
+        if axis in ("x", "y"):
+            mv = (ux if axis == "x" else uy) * float(direction)
+            out["move_vec"] = [float(mv[0]), float(mv[1])]
+            out["screen_dir"] = _screen_dir(mv)
+            db = cal.to_belt(10.0 * direction if axis == "x" else 0.0,
+                             10.0 * direction if axis == "y" else 0.0) - cal.to_belt(0.0, 0.0)
+            if abs(float(db[0])) >= abs(float(db[1])):
+                out["belt_dir"] = f"belt {'+' if db[0] >= 0 else '-'}x"
+            else:
+                out["belt_dir"] = f"belt {'+' if db[1] >= 0 else '-'}y"
+        else:
+            out["screen_dir"] = "UP" if direction > 0 else "DOWN"
+            out["belt_dir"] = "away from belt" if direction > 0 else "toward belt"
+    return out
+
+
+def set_robot_pose(data: dict) -> dict:
+    """POST /robot_pose: update (or clear) the live robot coordinate check overlay."""
+    global _robot_pose
+    if not data or data.get("clear") or data.get("active") is False:
+        with _lock:
+            _robot_pose = None
+        return {"active": False}
+    pos = data.get("pos")
+    from_pos = data.get("from_pos")
+    axis = data.get("axis") if data.get("axis") in ("x", "y", "z") else None
+    raw_dir = data.get("dir")
+    direction = (1 if int(raw_dir) > 0 else -1) if raw_dir in (-1, 1) else None
+    step = float(data["step"]) if data.get("step") is not None else None
+    pose = {
+        "active": True,
+        "pos": [float(v) for v in pos[:3]] if pos is not None else None,
+        "from_pos": [float(v) for v in from_pos[:3]] if from_pos is not None else None,
+        "axis": axis,
+        "dir": direction,
+        "step": step,
+        "updated": time.time(),
+    }
+    with _lock:
+        _robot_pose = pose
+        w, h = (_status.get("frame") or [VIEW_WIDTH, 400])[:2]
+    return dict(pose, geometry=robot_pose_geometry(pose, int(w), int(h)))
+
+
+def _put_outlined(image: np.ndarray, text: str, org: tuple[int, int], scale: float, color: tuple[int, int, int], thickness: int = 2) -> None:
+    cv2.putText(image, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), thickness + 2, cv2.LINE_AA)
+    cv2.putText(image, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thickness, cv2.LINE_AA)
+
+
+def draw_robot_overlay(image: np.ndarray, pose: dict | None = None, cal: robot_calibration.RobotCal | None = None) -> None:
+    """Draw robot coordinate-system compass, predicted robot location, and jog direction arrow on the camera image."""
+    if pose is None:
+        with _lock:
+            pose = dict(_robot_pose) if _robot_pose is not None else None
+    if not pose or not pose.get("active"):
+        return
+    h, w = image.shape[:2]
+    geom = robot_pose_geometry(pose, w, h, cal=cal)
+
+    # 1. Top dark translucent banner with move direction + coordinates
+    bar_h = 46
+    overlay = image.copy()
+    cv2.rectangle(overlay, (0, 0), (w, bar_h), (14, 22, 18), -1)
+    cv2.addWeighted(overlay, 0.78, image, 0.22, 0, image)
+
+    axis_label = geom.get("axis_label")
+    step = pose.get("step")
+    step_txt = f" ({step:g} mm)" if step is not None else ""
+    if not geom.get("has_cal"):
+        line1 = "COORD CHECK: no robot_cal.json"
+        line2 = "Run robot_calibration.py first"
+    else:
+        if axis_label:
+            line1 = f"MOVE {axis_label}{step_txt} -> {geom.get('belt_dir', '')} ({geom.get('screen_dir', '')})"
+        else:
+            line1 = "COORD CHECK ON | Tap X+ X- Y+ Y- to verify direction"
+        pos = pose.get("pos")
+        if pos is not None and "belt" in geom:
+            bx, by = geom["belt"]
+            off = "" if geom.get("on_frame") else " [off-frame]"
+            line2 = f"Robot X{pos[0]:.1f} Y{pos[1]:.1f} Z{pos[2]:.1f} | Belt x{bx:.0f} y{by:.0f} mm{off}"
+        else:
+            line2 = "Robot position unknown - press Home first"
+
+    _put_outlined(image, line1, (10, 20), 0.52, (90, 255, 130) if axis_label else (240, 248, 242), 1)
+    _put_outlined(image, line2, (10, 39), 0.44, (200, 225, 210), 1)
+
+    if not geom.get("has_cal"):
+        return
+
+    ux = np.array(geom["ux"], np.float32)
+    uy = np.array(geom["uy"], np.float32)
+
+    # 2. Robot Axis Compass (bottom-left)
+    box_x1, box_y1, box_x2, box_y2 = 8, max(bar_h + 6, h - 118), 132, h - 8
+    ov2 = image.copy()
+    cv2.rectangle(ov2, (box_x1, box_y1), (box_x2, box_y2), (14, 22, 18), -1)
+    cv2.addWeighted(ov2, 0.72, image, 0.28, 0, image)
+    cv2.rectangle(image, (box_x1, box_y1), (box_x2, box_y2), (80, 110, 95), 1)
+    cx, cy = (box_x1 + box_x2) // 2, (box_y1 + box_y2) // 2
+    r_len = 32.0
+    arms = [
+        ("X+", ux, (255, 220, 60)),
+        ("X-", -ux, (150, 140, 90)),
+        ("Y+", uy, (60, 210, 255)),
+        ("Y-", -uy, (100, 145, 165)),
+    ]
+    for label, vec, col in arms:
+        active_arm = (label == axis_label)
+        color = (70, 255, 100) if active_arm else col
+        thick = 3 if active_arm else (2 if label.endswith("+") else 1)
+        tip = (int(round(cx + vec[0] * r_len)), int(round(cy + vec[1] * r_len)))
+        cv2.arrowedLine(image, (cx, cy), tip, color, thick, cv2.LINE_AA, tipLength=0.28)
+        lx = int(round(cx + vec[0] * (r_len + 13))) - 9
+        ly = int(round(cy + vec[1] * (r_len + 13))) + 4
+        lx = max(box_x1 + 2, min(box_x2 - 22, lx))
+        ly = max(box_y1 + 13, min(box_y2 - 4, ly))
+        _put_outlined(image, label, (lx, ly), 0.42 if active_arm else 0.36, color, 1)
+
+    # 3. Predicted Robot Position crosshair (or edge pointer if off-frame)
+    pos = pose.get("pos")
+    if pos is not None and "px" in geom:
+        pu, pv = geom["px"]
+        if geom.get("on_frame"):
+            ix, iy = int(round(pu)), int(round(pv))
+            cv2.circle(image, (ix, iy), 11, (0, 0, 0), 4, cv2.LINE_AA)
+            cv2.circle(image, (ix, iy), 11, (255, 90, 255), 2, cv2.LINE_AA)
+            cv2.line(image, (ix - 16, iy), (ix + 16, iy), (255, 90, 255), 2, cv2.LINE_AA)
+            cv2.line(image, (ix, iy - 16), (ix, iy + 16), (255, 90, 255), 2, cv2.LINE_AA)
+            _put_outlined(image, f"R({pos[0]:.0f},{pos[1]:.0f})", (min(w - 110, ix + 14), max(bar_h + 16, iy - 8)), 0.45, (255, 150, 255), 1)
+        else:
+            dv = np.array([pu - w / 2.0, pv - h / 2.0], np.float32)
+            dn = float(np.hypot(*dv))
+            if dn >= 1.0:
+                dv /= dn
+                # Place an edge pointer near the border pointing toward where the robot is thought to be
+                tx = (w / 2.0 - 24) / abs(dv[0]) if abs(dv[0]) > 1e-3 else 1e9
+                ty = ((h - bar_h) / 2.0 - 24) / abs(dv[1]) if abs(dv[1]) > 1e-3 else 1e9
+                t_edge = min(tx, ty)
+                ex = int(round(w / 2.0 + dv[0] * t_edge))
+                ey = int(round((h + bar_h) / 2.0 + dv[1] * t_edge))
+                sx = int(round(ex - dv[0] * 34))
+                sy = int(round(ey - dv[1] * 34))
+                cv2.arrowedLine(image, (sx, sy), (ex, ey), (0, 0, 0), 5, cv2.LINE_AA, tipLength=0.35)
+                cv2.arrowedLine(image, (sx, sy), (ex, ey), (255, 110, 255), 2, cv2.LINE_AA, tipLength=0.35)
+                lx = max(140, min(w - 135, sx - 25))
+                ly = max(bar_h + 18, min(h - 14, sy - 8))
+                _put_outlined(image, f"Robot({pos[0]:.0f},{pos[1]:.0f})", (lx, ly), 0.44, (255, 150, 255), 1)
+
+    # 4. Big Movement Direction Arrow ("where it thinks the robot is moving towards" + X+/X-/Y+/Y-)
+    if axis_label and pose.get("axis") in ("x", "y") and "move_vec" in geom:
+        mv = np.array(geom["move_vec"], np.float32)
+        if geom.get("from_on_frame") and "from_px" in geom:
+            ax, ay = geom["from_px"]
+            end_x, end_y = geom["px"]
+            dist = float(np.hypot(end_x - ax, end_y - ay))
+            arrow_len = max(80.0, dist)
+        elif geom.get("on_frame") and "px" in geom:
+            ax, ay = geom["px"]
+            arrow_len = 80.0
+        else:
+            ax, ay = w * 0.55, (h + bar_h) * 0.52
+            arrow_len = 90.0
+        p1 = (int(round(ax)), int(round(ay)))
+        p2 = (
+            int(round(max(18, min(w - 18, ax + mv[0] * arrow_len)))),
+            int(round(max(bar_h + 18, min(h - 18, ay + mv[1] * arrow_len)))),
+        )
+        cv2.arrowedLine(image, p1, p2, (0, 0, 0), 7, cv2.LINE_AA, tipLength=0.28)
+        cv2.arrowedLine(image, p1, p2, (70, 255, 100), 3, cv2.LINE_AA, tipLength=0.28)
+        tag = f"Robot {axis_label}"
+        (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.72, 2)
+        tx = int(round(max(12, min(w - tw - 16, p2[0] + (10 if mv[0] >= 0 else -tw - 14)))))
+        ty = int(round(max(bar_h + th + 12, min(h - 14, p2[1] + (th + 6 if mv[1] >= 0 else -10)))))
+        cv2.rectangle(image, (tx - 6, ty - th - 6), (tx + tw + 6, ty + 6), (14, 22, 18), -1)
+        cv2.rectangle(image, (tx - 6, ty - th - 6), (tx + tw + 6, ty + 6), (70, 255, 100), 2)
+        cv2.putText(image, tag, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (70, 255, 100), 2, cv2.LINE_AA)
+    elif axis_label and pose.get("axis") == "z":
+        cx2, cy2 = int(w * 0.55), int((h + bar_h) * 0.52)
+        dy = -45 if pose.get("dir", 1) > 0 else 45
+        cv2.arrowedLine(image, (cx2, cy2 - dy // 2), (cx2, cy2 + dy // 2), (0, 0, 0), 7, cv2.LINE_AA, tipLength=0.35)
+        cv2.arrowedLine(image, (cx2, cy2 - dy // 2), (cx2, cy2 + dy // 2), (70, 255, 100), 3, cv2.LINE_AA, tipLength=0.35)
+        _put_outlined(image, f"Robot {axis_label} ({geom.get('screen_dir', '')})", (cx2 + 16, cy2 + 6), 0.65, (70, 255, 100), 2)
+
+
 def draw_calibration(image: np.ndarray) -> None:
     """Captured lens views as outlines, and the corners just found."""
     with _lock:
@@ -1122,8 +1372,10 @@ def run_video(source: str, model_id: str, predict, title: str, note: str, camera
             last_tick = now
         camera = draw(frame, preds, infer_ms, crop)
         draw_calibration(camera)
+        draw_robot_overlay(camera)
         image = extend_for_prediction(camera)
         clean = clean_view(frame, preds, crop)
+        draw_robot_overlay(clean)
         whole = drop_edge_cut(preds, (x1, y1, x2, y2), belt_tracker.travel_direction())
         info = belt_tracker.annotate(image, captured, whole, grid)
         if recorder is not None:
@@ -1663,9 +1915,15 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if path in ("/point", "/record"):
+        if path in ("/point", "/record", "/robot_pose"):
             if path == "/record":
                 body = json.dumps(record_payload()).encode()
+            elif path == "/robot_pose":
+                with _lock:
+                    pose = dict(_robot_pose) if _robot_pose is not None else None
+                    w, h = (_status.get("frame") or [VIEW_WIDTH, 400])[:2]
+                payload = dict(pose, geometry=robot_pose_geometry(pose, int(w), int(h))) if pose else {"active": False}
+                body = json.dumps(payload).encode()
             else:
                 with _lock:
                     body = json.dumps(_status["point"]).encode()
@@ -1735,7 +1993,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if path not in ("/settings", "/calibrate", "/point"):
+        if path not in ("/settings", "/calibrate", "/point", "/robot_pose"):
             self.send_error(404)
             return
         length = int(self.headers.get("Content-Length", "0"))
@@ -1747,6 +2005,8 @@ class Handler(BaseHTTPRequestHandler):
                 message = "ok"
             elif path == "/point":
                 message = measure_point(json.loads(raw)["px"])
+            elif path == "/robot_pose":
+                message = set_robot_pose(json.loads(raw))
             else:
                 message = calibrate(json.loads(raw))
         except (ValueError, TypeError, AttributeError, KeyError, cv2.error) as exc:

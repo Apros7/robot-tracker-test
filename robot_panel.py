@@ -24,6 +24,7 @@ Power off (admin mode): refused while belt_pick.py (or belt_follow.py) runs; oth
 recording, releases the ports like Start (conveyor stop, valve off, M502) and runs POWEROFF
 (systemctl poweroff: logind allows it without a password from the logged-in desktop session).
 """
+import json
 import os
 import pty
 import queue
@@ -110,6 +111,8 @@ class Panel:
         self.belt_z = None    # highest belt touch in robot_cal.json
         self.floor_z = None   # lowest jog Z; None without robot_cal.json (jogging off)
         self.belt_override = False   # admin override: allow jogging down to ctl.Z_MIN to set a new belt height
+        self.coord_check = False     # admin overlay on camera stream showing predicted robot movement
+        self._pose_pushed = False
         self._load_floor()
         self.proc = self.master = None
         self.lines, self.pending = [], ""
@@ -167,6 +170,7 @@ class Panel:
             "belt_override": self.belt_override,
             "belt_z": self.belt_z,
             "floor_z": None if self.floor_z is None else round(self.floor_z, 1),
+            "coord_check": self.coord_check,
         })
 
     def _worker(self):
@@ -176,6 +180,8 @@ class Panel:
             except queue.Empty:
                 if self.c is not None and time.time() - self.last_used > IDLE_RELEASE_S:
                     self.belt_override = False
+                    self.coord_check = False
+                    self._push_pose(active=False)
                     ok = self._release()
                     self._send(msg="Robot port released (idle): Home before jogging" if ok else
                                "! robot didn't confirm its acceleration reset (M502): power-cycle it before belt_pick")
@@ -184,7 +190,7 @@ class Panel:
             try:
                 {"home": self._home, "jog": self._jog, "start": self._start, "grip": self._grip,
                  "poweroff": self._poweroff, "belt_override": self._belt_override,
-                 "set_belt": self._set_belt}[cmd["cmd"]](cmd)
+                 "set_belt": self._set_belt, "coord_check": self._coord_check}[cmd["cmd"]](cmd)
             except KeyError:
                 self._send(msg=f"unknown command {cmd.get('cmd')}")
             except BaseException as e:   # find_devices raises SystemExit when the robot isn't found
@@ -214,6 +220,8 @@ class Panel:
             self._send(busy="Homing (G28)", msg="")
             try:
                 self.c.reference()
+                if self.coord_check:
+                    self._push_pose(pos=self.c.pos, active=True)
                 self._send(busy=None, msg="Homed")
                 return
             except (SystemExit, OSError, Exception) as e:
@@ -293,6 +301,9 @@ class Panel:
         if target is None:
             return self._send(msg=f"Not moved: {why}")
         x, y, z = target
+        if self.coord_check:
+            self._push_pose(pos=target, from_pos=self.c.pos, axis=cmd["axis"],
+                            direction=1 if cmd["dir"] > 0 else -1, step=step, active=True)
         self.accel_changed = True
         try:
             ok, reply = self.c.robot_cmd(f"G01 X{x:.1f} Y{y:.1f} Z{z:.1f} F{JOG_FEED} A{JOG_ACCEL}")
@@ -316,6 +327,41 @@ class Panel:
             self._connect()
         (self.c.att.grab if cmd.get("close") else self.c.att.release)()
         self._send(busy=None, msg="Gripper closed" if cmd.get("close") else "Gripper open")
+
+    def _post_pose(self, payload):
+        try:
+            req = urllib.request.Request(
+                LIVE + "/robot_pose",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            urllib.request.urlopen(req, timeout=0.5).read()
+        except Exception:
+            pass
+
+    def _push_pose(self, pos=None, from_pos=None, axis=None, direction=None, step=None, active=None):
+        if active is None:
+            active = self.coord_check
+        if not active and not self._pose_pushed:
+            return
+        self._pose_pushed = bool(active)
+        payload = {"active": False, "clear": True} if not active else {
+            "active": True,
+            "pos": None if pos is None else [round(float(v), 1) for v in pos],
+            "from_pos": None if from_pos is None else [round(float(v), 1) for v in from_pos],
+            "axis": axis,
+            "dir": direction,
+            "step": step,
+        }
+        threading.Thread(target=self._post_pose, args=(payload,), daemon=True).start()
+
+    def _coord_check(self, cmd):
+        enabled = bool(cmd.get("enabled"))
+        self.coord_check = enabled
+        pos = self.c.pos if self.c is not None else None
+        self._push_pose(pos=pos, active=enabled)
+        self._send(msg="Coordinate check on: tap X+/X-/Y+/Y- and compare with the camera arrow" if enabled else "")
 
     def _belt_override(self, cmd):
         enabled = bool(cmd.get("enabled"))
@@ -366,6 +412,8 @@ class Panel:
         if self.accel_changed and self.c is None:   # an earlier M502 failed: try again
             self._connect()
         self.belt_override = False
+        self.coord_check = False
+        self._push_pose(active=False)
         if not self._release():   # belt_pick needs the robot and Uno ports
             return self._send(msg="! robot didn't confirm its acceleration reset (M502): power-cycle it before Start")
         answers = Answers(bool(cmd.get("swapped")), max(0, min(100, int(cmd.get("belt", 0)))))
@@ -384,6 +432,8 @@ class Panel:
         if self.running() or self._others():
             return self._send(msg=f"! {'belt_pick.py' if self.running() else self._others()} is running: STOP it before turning off")
         self.belt_override = False
+        self.coord_check = False
+        self._push_pose(active=False)
         self._send(busy="Turning off", msg="")
         try:   # a recording's last pictures are written by live.py's writer thread; give it a moment
             urllib.request.urlopen(urllib.request.Request(LIVE + "/record/stop", method="POST", data=b""), timeout=2).read()

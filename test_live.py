@@ -170,3 +170,59 @@ class CleanViewTest(unittest.TestCase):
         self.assertEqual(out[20, 40].tolist(), [255, 255, 255])   # on the outline: white
         self.assertEqual(out[30, 40].tolist(), [200, 200, 200])   # inside the outline: not filled
         self.assertEqual(frame[30, 40].tolist(), [200, 200, 200])   # the input is not drawn on
+
+
+class RobotOverlayTest(unittest.TestCase):
+    def test_robot_pose_geometry_and_draw(self):
+        import numpy as np
+        import belt_tracker
+        import robot_calibration as rc
+
+        # Belt +x runs right->left (640->0), belt +y runs top->bottom (30->330)
+        old_h = belt_tracker.H.copy()
+        try:
+            belt_tracker.set_calibration(
+                [[0.0, 30.0], [640.0, 30.0], [640.0, 330.0], [0.0, 330.0]],
+                [[1280.0, 0.0], [0.0, 0.0], [0.0, 600.0], [1280.0, 600.0]],
+            )
+            cal = rc.RobotCal(
+                860.0, [87.0, -133.0],
+                [(0.0, -915.0), (110.5, -915.0), (221.0, -915.0)],
+            )
+            pose_x = {
+                "active": True,
+                "from_pos": [0.0, -23.0, -850.0],
+                "pos": [10.0, -23.0, -850.0],
+                "axis": "x", "dir": 1, "step": 10.0,
+            }
+            geom = live.robot_pose_geometry(pose_x, 640, 400, cal=cal)
+            self.assertTrue(geom["has_cal"])
+            self.assertEqual(geom["axis_label"], "X+")
+            # DOWNSTREAM_X = -1: Robot X+ -> belt -x -> RIGHT in this camera
+            self.assertEqual(geom["belt_dir"], "belt -x")
+            self.assertEqual(geom["screen_dir"], "RIGHT")
+            self.assertTrue(geom["on_frame"])
+
+            pose_y = {
+                "active": True,
+                "from_pos": [0.0, -23.0, -850.0],
+                "pos": [0.0, -33.0, -850.0],
+                "axis": "y", "dir": -1, "step": 10.0,
+            }
+            geom_y = live.robot_pose_geometry(pose_y, 640, 400, cal=cal)
+            self.assertEqual(geom_y["axis_label"], "Y-")
+            # y_edges = [87, -133]: Robot Y- -> belt +y -> DOWN in this camera
+            self.assertEqual(geom_y["belt_dir"], "belt +y")
+            self.assertEqual(geom_y["screen_dir"], "DOWN")
+
+            # Drawing modifies the frame cleanly without raising (both on-frame and off-frame)
+            img = np.zeros((400, 640, 3), np.uint8)
+            live.draw_robot_overlay(img, pose=pose_x, cal=cal)
+            self.assertGreater(int(img.sum()), 0)
+
+            off_pose = dict(pose_x, pos=[-1000.0, -23.0, -850.0], from_pos=[-990.0, -23.0, -850.0])
+            img2 = np.zeros((400, 640, 3), np.uint8)
+            live.draw_robot_overlay(img2, pose=off_pose, cal=cal)
+            self.assertGreater(int(img2.sum()), 0)
+        finally:
+            belt_tracker.H = old_h

@@ -418,6 +418,52 @@ class BeltOverrideTest(unittest.TestCase):
                 self.assertIn("-857", s["msg"])
 
 
+class CoordCheckTest(unittest.TestCase):
+    def test_coord_check_posts_pose_on_toggle_and_jog(self):
+        c = FakeController()
+        c.pos = (0.0, -23.0, -850.0)
+        states, posted = [], []
+        p = robot_panel.Panel(states.append)
+        p.c, p.floor_z = c, -910.0
+        done_ev = threading.Event()
+
+        def fake_post(payload):
+            posted.append(payload)
+            done_ev.set()
+
+        with mock.patch.object(p, "_post_pose", side_effect=fake_post):
+            # Jog while coord_check is off does not post anything
+            p.submit({"cmd": "jog", "axis": "x", "dir": 1})
+            wait_for(states, lambda s: s["pos"] == [10.0, -23.0, -850.0])
+            self.assertEqual(posted, [])
+
+            # Turn coord_check on -> posts active=True with current pos
+            done_ev.clear()
+            p.submit({"cmd": "coord_check", "enabled": True})
+            wait_for(states, lambda s: s["coord_check"] is True)
+            self.assertTrue(done_ev.wait(2))
+            self.assertTrue(posted[-1]["active"])
+            self.assertEqual(posted[-1]["pos"], [10.0, -23.0, -850.0])
+
+            # Jog Y- -> posts from_pos, target pos, axis="y", dir=-1
+            done_ev.clear()
+            p.submit({"cmd": "jog", "axis": "y", "dir": -1, "step": 10})
+            wait_for(states, lambda s: s["pos"] == [10.0, -33.0, -850.0])
+            self.assertTrue(done_ev.wait(2))
+            self.assertEqual(posted[-1]["axis"], "y")
+            self.assertEqual(posted[-1]["dir"], -1)
+            self.assertEqual(posted[-1]["from_pos"], [10.0, -23.0, -850.0])
+            self.assertEqual(posted[-1]["pos"], [10.0, -33.0, -850.0])
+
+            # Turn coord_check off -> posts clear
+            done_ev.clear()
+            p.submit({"cmd": "coord_check", "enabled": False})
+            wait_for(states, lambda s: s["coord_check"] is False)
+            self.assertTrue(done_ev.wait(2))
+            self.assertFalse(posted[-1]["active"])
+
+
 if __name__ == "__main__":
     unittest.main()
+
 
