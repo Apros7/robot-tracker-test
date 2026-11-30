@@ -79,15 +79,34 @@ class FrameRecorder:
                 if free_gb(self.out_dir) < self.min_free_gb:
                     self.message = f"USB drive nearly full ({free_gb(self.out_dir):.1f} GB free): not recording"
                 else:
-                    self.folder = self.out_dir / (PREFIX + time.strftime("%Y-%m-%d_%H-%M-%S"))
+                    base = PREFIX + time.strftime("%Y-%m-%d_%H-%M-%S")
+                    cand = self.out_dir / base
+                    suffix = 2
+                    while cand.exists():
+                        cand = self.out_dir / f"{base}_{suffix}"
+                        suffix += 1
+                    self.folder = cand
                     self.folder.mkdir()
                     self.crop = [int(v) for v in crop] if crop else None
                     (self.folder / "crop.json").write_text(json.dumps({"crop_view_px": self.crop}), encoding="utf-8")
                     self.started, self.next_t, self.saved, self.dropped, self.message = time.time(), 0.0, 0, 0, ""
         return self._status()
 
+    def _active_mount(self) -> Path | None:
+        if self.mount is None:
+            return None
+        if self.mount.is_mount():
+            return self.mount
+        if self.mount == USB_MOUNT and self.mount.parent.is_dir():
+            for cand in sorted(self.mount.parent.glob(self.mount.name + "*")):
+                if cand.is_mount():
+                    self.mount = cand
+                    self.out_dir = cand / "recordings"
+                    return cand
+        return None
+
     def drive_ok(self) -> bool:
-        return self.mount is None or self.mount.is_mount()
+        return self.mount is None or self._active_mount() is not None
 
     def stop(self, message: str = "") -> dict:
         with self.lock:

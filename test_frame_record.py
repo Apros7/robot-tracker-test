@@ -131,7 +131,8 @@ class PendingTest(unittest.TestCase):
             self.assertEqual(sorted((folder / "uploaded.txt").read_text().split()),
                              [f"{folder.name}_000000.jpg", f"{folder.name}_000002.jpg"])
             self.assertEqual(roboflow_upload.main(), 0)
-        self.assertEqual(sorted((folder / "uploaded.txt").read_text().split()),
+        archived = folder.parent / "uploaded" / folder.name
+        self.assertEqual(sorted((archived / "uploaded.txt").read_text().split()),
                          [f"{folder.name}_{i:06d}.jpg" for i in range(3)])
         self.assertEqual(calls[-1], ("proj", f"{folder.name}_000001.jpg", folder.name))
 
@@ -198,6 +199,40 @@ class TargetTest(unittest.TestCase):
         with mock.patch.object(roboflow_upload, "TARGET", bad), mock.patch("sys.argv", ["x"]), \
                 mock.patch.dict("os.environ", {"ROBOFLOW_UPLOAD_API_KEY": "k", "ROBOFLOW_UPLOAD_PROJECT": "p"}):
             self.assertEqual(roboflow_upload.main(), 1)
+
+
+
+class ArchiveAndSummaryTest(unittest.TestCase):
+    def test_second_recording_same_second_gets_unique_folder(self):
+        tmp = Path(tempfile.mkdtemp())
+        rec = frame_record.FrameRecorder(tmp, interval_s=0.5, min_free_gb=0, mount=None)
+        with mock.patch("frame_record.time.strftime", return_value="2026-11-30_12-00-00"):
+            f1 = rec.start()["folder"]
+            rec.stop()
+            f2 = rec.start()["folder"]
+            rec.stop()
+        self.assertEqual((f1, f2), ("frames_2026-11-30_12-00-00", "frames_2026-11-30_12-00-00_2"))
+
+    def test_pending_summary_counts_mb_and_archive_moves_completed_only(self):
+        root_tmp = Path(tempfile.mkdtemp())
+        out_dir = root_tmp / "recordings"
+        done_f = out_dir / "frames_2026-11-30_10-00-00"
+        part_f = out_dir / "frames_2026-11-30_11-00-00"
+        done_f.mkdir(parents=True); part_f.mkdir(parents=True)
+        (done_f / "a.jpg").write_bytes(b"x" * 500_000)
+        (done_f / roboflow_upload.UPLOADED).write_text("a.jpg\n")
+        (part_f / "b.jpg").write_bytes(b"y" * 1_500_000)
+        (part_f / "c.jpg").write_bytes(b"z" * 500_000)
+        (part_f / roboflow_upload.UPLOADED).write_text("b.jpg\n")
+
+        s = roboflow_upload.pending_summary(out_dir=out_dir)
+        self.assertEqual((s["files"], s["folders"], s["mb"]), (1, 1, 0.5))
+
+        moved = roboflow_upload.archive_completed(out_dir=out_dir)
+        self.assertEqual(moved, [done_f.name])
+        self.assertFalse(done_f.exists())
+        self.assertTrue((root_tmp / "uploaded" / done_f.name / "a.jpg").exists())
+        self.assertTrue(part_f.exists())
 
 
 if __name__ == "__main__":

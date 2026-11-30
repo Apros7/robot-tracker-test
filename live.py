@@ -263,13 +263,26 @@ def record_crops() -> dict:
     return {"record_crop": list(offered), "detection_crop": list(detection) if detection else None, "view": [w, h]}
 
 
+def record_payload(status: dict | None = None) -> dict:
+    """Status dict for GET /record, POST /record/start and POST /record/stop, including pending upload MB."""
+    st = status if status is not None else _frames.status()
+    out = dict(st, **record_crops())
+    try:
+        import roboflow_upload
+        active = st["folder"] if st.get("recording") else None
+        out["pending"] = roboflow_upload.pending_summary(skip=active)
+    except Exception:
+        out["pending"] = {"files": 0, "folders": 0, "bytes": 0, "mb": 0.0}
+    return out
+
+
 def start_recording(data: dict) -> dict:
     """POST /record/start: `{"crop": [x1, y1, x2, y2]}` (view pixels) saves that as the training rectangle,
     `{"crop": null}` goes back to the detection crop, no "crop" keeps the saved one. Returns the status."""
     if "crop" in data:
         apply_settings({"record_crop": data["crop"]})
     crop = record_crops()["record_crop"]
-    return dict(_frames.start(crop), **record_crops())
+    return record_payload(_frames.start(crop))
 
 
 def clamp_crop(crop, width: int, height: int) -> tuple[int, int, int, int] | None:
@@ -1633,12 +1646,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path in ("/point", "/record"):
             if path == "/record":
-                body = json.dumps(dict(_frames.status(), **record_crops())).encode()
+                body = json.dumps(record_payload()).encode()
             else:
                 with _lock:
                     body = json.dumps(_status["point"]).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -1685,9 +1699,9 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             try:
                 data = json.loads(self.rfile.read(length) or b"{}") if length else {}
-                result = start_recording(data) if path == "/record/start" else _frames.stop()
-            except (ValueError, TypeError) as exc:
-                result = dict(_frames.status(), message=f"Bad crop: {exc}")
+                result = start_recording(data) if path == "/record/start" else record_payload(_frames.stop())
+            except (ValueError, TypeError, OSError) as exc:
+                result = record_payload(dict(_frames.status(), message=f"Record error: {exc}"))
             body = json.dumps(result).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

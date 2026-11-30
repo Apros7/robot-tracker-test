@@ -20,6 +20,7 @@ import argparse
 import concurrent.futures as cf
 import json
 import os
+import shutil
 import sys
 import time
 import urllib.request
@@ -85,6 +86,54 @@ def pending(out_dir=None, skip=None, since=None):
     return todo
 
 
+def pending_summary(out_dir=None, skip=None, since=None) -> dict:
+    """Count and total size of not-yet-uploaded pictures: {files, folders, bytes, mb}."""
+    if since is None:
+        try:
+            _, since = load_target()
+        except Exception:
+            since = None
+    todo = pending(out_dir=out_dir, skip=skip, since=since)
+    total_files = 0
+    total_bytes = 0
+    for _, files in todo:
+        total_files += len(files)
+        for p in files:
+            try:
+                total_bytes += p.stat().st_size
+            except OSError:
+                pass
+    return {"files": total_files, "folders": len(todo), "bytes": total_bytes, "mb": round(total_bytes / 1e6, 1)}
+
+
+def archive_completed(out_dir=None, skip=None) -> list[str]:
+    """Move fully uploaded recordings/frames_* folders into sibling uploaded/ so recordings/ only holds pending batches."""
+    base = Path(out_dir or frame_record.OUT_DIR)
+    if not base.is_dir():
+        return []
+    dest_root = (base.parent / "uploaded") if base.name == "recordings" else (base / "uploaded")
+    moved = []
+    for folder in sorted(base.glob(frame_record.PREFIX + "*")):
+        if not folder.is_dir() or folder.name == skip:
+            continue
+        done_file = folder / UPLOADED
+        if not done_file.exists():
+            continue
+        done = set(done_file.read_text().split())
+        jpgs = list(folder.glob("*.jpg"))
+        if not jpgs or any(p.name not in done for p in jpgs):
+            continue
+        dest_root.mkdir(parents=True, exist_ok=True)
+        target = dest_root / folder.name
+        n = 2
+        while target.exists():
+            target = dest_root / f"{folder.name}_{n}"
+            n += 1
+        shutil.move(str(folder), str(target))
+        moved.append(folder.name)
+    return moved
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--dry-run", action="store_true", help="only count what would be uploaded")
@@ -100,20 +149,27 @@ def main():
     project = target or project
     if since is not None:
         print(f"project {project}: only pictures from {time.strftime('%Y-%m-%d %H:%M', time.localtime(since))} on", flush=True)
-    todo = pending(skip=recording_now(), since=since)
+    active = recording_now()
+    if not args.dry_run:
+        archive_completed(skip=active)
+    todo = pending(skip=active, since=since)
     total = sum(len(files) for _, files in todo)
-    print(f"{total} pictures to upload in {len(todo)} recordings", flush=True)
+    total_mb = round(sum(p.stat().st_size for _, files in todo for p in files if p.exists()) / 1e6, 1)
+    print(f"{total} pictures ({total_mb:.1f} MB) to upload in {len(todo)} recordings", flush=True)
     if args.dry_run or total == 0:
-        print(f"DONE {'nothing new to upload' if total == 0 else f'{total} would be uploaded'}", flush=True)
+        print(f"DONE {'nothing new to upload' if total == 0 else f'{total} ({total_mb:.1f} MB) would be uploaded'}", flush=True)
         return 0
     if not key or not project:
         print("FAILED set ROBOFLOW_UPLOAD_API_KEY and ROBOFLOW_UPLOAD_PROJECT in .env", flush=True)
         return 1
     done, failed = upload_all(key, project, todo, total)
+    moved = archive_completed(skip=active)
+    if moved:
+        print(f"moved {len(moved)} completed recording(s) to uploaded/", flush=True)
     if failed:
         print(f"FAILED after {done} of {total}: {failed}", flush=True)
         return 1
-    print(f"DONE uploaded {done} pictures to {project}", flush=True)
+    print(f"DONE uploaded {done} pictures ({total_mb:.1f} MB) to {project}", flush=True)
     return 0
 
 
