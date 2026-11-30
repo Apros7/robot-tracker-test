@@ -89,11 +89,12 @@ class RobotCal:
 
     def __init__(self, line_mm: float, y_edges, z_profile, scale: float = ALONG_SCALE,
                  w_sign: float = 1.0, w_offset: float = 0.0, drop=None, camera_cal_id: str | None = None,
-                 made: str | None = None, touches=(), report=None):
+                 made: str | None = None, touches=(), report=None, downstream_x: float = DOWNSTREAM_X):
         self.line_mm = float(line_mm)
         self.y_edges = [float(v) for v in y_edges]
         self.z_profile = [(float(y), float(z)) for y, z in z_profile]
         self.scale = float(scale)                     # robot X units per belt mm along the belt
+        self.downstream_x = 1.0 if float(downstream_x) >= 0 else -1.0
         self.w_sign, self.w_offset = float(w_sign), float(w_offset)
         self.drop = None if drop is None else [float(v) for v in drop]   # robot [X, Y] or [X, Y, Z]
         self.camera_cal_id = camera_cal_id
@@ -104,13 +105,13 @@ class RobotCal:
     def to_robot(self, x_mm: float, y_mm: float) -> np.ndarray:
         """Robot (X, Y) of belt mm (x, y)."""
         y0, y1 = self.y_edges
-        return np.array([DOWNSTREAM_X * self.scale * (x_mm - self.line_mm),
+        return np.array([self.downstream_x * self.scale * (x_mm - self.line_mm),
                          y0 + (y1 - y0) * y_mm / BELT_WIDTH_MM])
 
     def to_belt(self, x: float, y: float) -> np.ndarray:
         """Belt mm (x, y) of robot (X, Y)."""
         y0, y1 = self.y_edges
-        return np.array([self.line_mm + x / (DOWNSTREAM_X * self.scale), (y - y0) / (y1 - y0) * BELT_WIDTH_MM])
+        return np.array([self.line_mm + x / (self.downstream_x * self.scale), (y - y0) / (y1 - y0) * BELT_WIDTH_MM])
 
     def z_at(self, x: float, y: float) -> float:
         """Belt surface (robot Z, fingertips touching) at robot (X, Y): the parabola through the
@@ -150,6 +151,7 @@ class RobotCal:
     def to_dict(self) -> dict:
         return {"made": self.made, "camera_cal_id": self.camera_cal_id, "line_mm": self.line_mm,
                 "y_edges": self.y_edges, "z_profile": self.z_profile, "scale": self.scale,
+                "downstream_x": self.downstream_x,
                 "w_sign": self.w_sign, "w_offset": self.w_offset, "drop": self.drop,
                 "touches": self.touches, "report": self.report}
 
@@ -157,7 +159,8 @@ class RobotCal:
     def from_dict(cls, d: dict) -> "RobotCal":
         return cls(d["line_mm"], d["y_edges"], d["z_profile"], d.get("scale", ALONG_SCALE),
                    d.get("w_sign", 1.0), d.get("w_offset", 0.0), d.get("drop"), d.get("camera_cal_id"),
-                   d.get("made"), d.get("touches", ()), d.get("report"))
+                   d.get("made"), d.get("touches", ()), d.get("report"),
+                   d.get("downstream_x", DOWNSTREAM_X))
 
     def save(self, path: Path | None = None) -> None:
         Path(path or CAL_FILE).write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
@@ -173,7 +176,8 @@ class RobotCal:
 
 
 def calibrate(cam_x_mm: float, distance_mm: float, outer, inner, middle, drop,
-              camera_cal_id: str | None = None, w=(1.0, 0.0)) -> RobotCal:
+              camera_cal_id: str | None = None, w=(1.0, 0.0),
+              downstream_x: float = DOWNSTREAM_X, across_y: float = ACROSS_Y) -> RobotCal:
     """RobotCal from the pick-line calibration.
 
     cam_x_mm: belt x of the measured spot in the camera view; distance_mm: from it along the belt
@@ -182,8 +186,8 @@ def calibrate(cam_x_mm: float, distance_mm: float, outer, inner, middle, drop,
     the old file (belt_follow.py --calibrate sets it)."""
     outer, inner, middle = (list(map(float, p)) for p in (outer, inner, middle))
     named = [("outer edge", outer), ("inner edge", inner), ("middle", middle)]
-    # y = 0 is the edge further along robot -ACROSS_Y
-    e0, e1 = sorted((outer, inner), key=lambda p: -ACROSS_Y * p[1], reverse=True)
+    # y = 0 is the edge further along robot -across_y
+    e0, e1 = sorted((outer, inner), key=lambda p: -across_y * p[1], reverse=True)
     if abs(e1[1] - e0[1]) < 20:
         raise ValueError("the two edge touches are less than 20 mm apart in robot Y")
     y_mid = (middle[1] - e0[1]) / (e1[1] - e0[1]) * BELT_WIDTH_MM
@@ -192,7 +196,7 @@ def calibrate(cam_x_mm: float, distance_mm: float, outer, inner, middle, drop,
     cal = RobotCal(cam_x_mm + distance_mm, [e0[1], e1[1]],
                    [(0.0, e0[2]), (y_mid, middle[2]), (BELT_WIDTH_MM, e1[2])],
                    ALONG_SCALE, w[0], w[1], drop, camera_cal_id, time.strftime("%Y-%m-%d %H:%M:%S"),
-                   [{"name": n, "robot": p} for n, p in named])
+                   [{"name": n, "robot": p} for n, p in named], downstream_x=downstream_x)
     across = abs(e1[1] - e0[1]) / BELT_WIDTH_MM
     cal.report = {
         "line_mm": round(cal.line_mm, 1),

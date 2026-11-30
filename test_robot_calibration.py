@@ -40,6 +40,24 @@ class CalibrateTest(unittest.TestCase):
         self.assertEqual(swapped.report["y0_edge"], "inner")
         self.assertEqual([n for n, _ in swapped.edges()], ["outer edge", "inner edge"])
 
+    def test_positive_downstream_x_and_across_y_round_trip(self):
+        outer, inner, middle = touches()
+        cal = rc.calibrate(150.0, 500.0, outer, inner, middle, [0.0, 200.0, -760.0],
+                           downstream_x=1.0, across_y=1.0)
+        self.assertEqual(cal.downstream_x, 1.0)
+        # +x along belt -> +X robot; +y across belt -> +Y robot (y=0 is smaller Y)
+        x, _ = cal.to_robot(750.0, 50.0)
+        self.assertAlmostEqual(x, 100.0 * rc.ALONG_SCALE)
+        np.testing.assert_allclose(cal.to_robot(650.0, 0.0), [0.0, -103.1])
+        np.testing.assert_allclose(cal.to_robot(650.0, W), [0.0, 110.0])
+        np.testing.assert_allclose(cal.to_belt(*cal.to_robot(712.0, 33.0)), [712.0, 33.0], atol=1e-9)
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "cal.json"
+            cal.save(p)
+            loaded = rc.RobotCal.load(p)
+            self.assertEqual(loaded.downstream_x, 1.0)
+            np.testing.assert_allclose(loaded.to_robot(712.0, 33.0), cal.to_robot(712.0, 33.0))
+
     def test_height_goes_through_all_three_touches(self):
         for y, z in ((0.0, -835.0), (W / 2, -836.0), (W, -834.0)):
             self.assertAlmostEqual(self.cal.z_at(*self.cal.to_robot(650.0, y)), z, places=6)
