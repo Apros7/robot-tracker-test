@@ -87,6 +87,10 @@ _frame_cond = threading.Condition(_lock)
 _frame_seq = 0
 _jpeg: bytes | None = None
 _jpeg_clean: bytes | None = None   # /stream?view=clean (clean_view), None while a placeholder shows
+_full_viewers: int = 0
+_clean_viewers: int = 0
+_stream_width: int = 0             # optional downscale width for /stream?view=clean (0 = keep VIEW_WIDTH 640)
+STREAM_JPEG_QUALITY = 70           # lighter MJPEG encode/decode for touchscreen & browser streams
 _robot_pose: dict | None = None    # coordinate check overlay from robot_panel.py (POST /robot_pose)
 _robot_cal_cache: tuple[float | None, robot_calibration.RobotCal | None] = (None, None)
 _status = {
@@ -416,21 +420,37 @@ def extend_for_prediction(camera: np.ndarray) -> np.ndarray:
     return canvas
 
 
-def encode(image: np.ndarray) -> bytes:
-    ok, buf = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+def encode(image: np.ndarray, quality: int = 80) -> bytes:
+    ok, buf = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
     if not ok:
         raise RuntimeError("Could not encode frame")
     return buf.tobytes()
 
 
+def _downscale_stream(image: np.ndarray, width: int) -> np.ndarray:
+    if width <= 0 or image.shape[1] <= width:
+        return image
+    h = max(2, int(round(image.shape[0] * width / image.shape[1])))
+    return cv2.resize(image, (width, h), interpolation=cv2.INTER_AREA)
+
+
 def publish(image: np.ndarray, clean: np.ndarray | None = None, **status) -> None:
-    """New page image (and the clean view for /stream?view=clean; None = the same image, e.g. a placeholder)."""
+    """New page image (and the clean view for /stream?view=clean; None = the same image, e.g. a placeholder).
+    Skips JPEG encoding for streams with no active viewer once a first frame is cached."""
     global _jpeg, _jpeg_clean, _frame_seq
-    payload = encode(image)
-    clean_payload = encode(clean) if clean is not None else None
     with _frame_cond:
-        _jpeg = payload
-        _jpeg_clean = clean_payload
+        need_full = _full_viewers > 0 or _jpeg is None or clean is None
+        need_clean = clean is not None and (_clean_viewers > 0 or _jpeg_clean is None)
+        sw = _stream_width
+    payload = encode(image, STREAM_JPEG_QUALITY if clean is not None else 80) if need_full else None
+    clean_payload = encode(_downscale_stream(clean, sw), STREAM_JPEG_QUALITY) if need_clean else None
+    with _frame_cond:
+        if payload is not None:
+            _jpeg = payload
+        if clean is None:
+            _jpeg_clean = None
+        elif clean_payload is not None:
+            _jpeg_clean = clean_payload
         _frame_seq += 1
         _status.update(status)
         _frame_cond.notify_all()
@@ -1281,7 +1301,7 @@ def camera_lost() -> None:
 
 
 def run_video(source: str, model_id: str, predict, title: str, note: str, camera_size=CAMERA_SIZE, recorder=None,
-              rotate180: bool = False) -> None:
+              rotate180: bool = False, max_fps: float = 0.0) -> None:
     """The camera/detector/tracker loop. `recorder` (pick_record.Recorder, from --record) gets every frame;
     `rotate180` turns each frame before anything else sees it."""
     global _raw_frame, _clean_frame
@@ -1307,6 +1327,7 @@ def run_video(source: str, model_id: str, predict, title: str, note: str, camera
     grabber = None if loop else LatestFrame(cap)
     seq = 0
     while True:
+        loop_t0 = time.perf_counter()
         if grabber is None:
             ok, full = cap.read()
             stamp = time.time()
@@ -1426,6 +1447,10 @@ def run_video(source: str, model_id: str, predict, title: str, note: str, camera
                 for p in info["previews"]
             ],
         )
+        if max_fps > 0:
+            rem = (1.0 / max_fps) - (time.perf_counter() - loop_t0)
+            if rem > 0.002:
+                time.sleep(rem)
 
 
 PAGE = """<!doctype html>
@@ -1950,12 +1975,18 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if path == "/stream":
+            global _full_viewers, _clean_viewers
             clean_view_wanted = "view=clean" in self.path
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             last_seq = -1
+            with _frame_cond:
+                if clean_view_wanted:
+                    _clean_viewers += 1
+                else:
+                    _full_viewers += 1
             try:
                 while True:
                     with _frame_cond:
@@ -1974,6 +2005,12 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
                 return
+            finally:
+                with _frame_cond:
+                    if clean_view_wanted:
+                        _clean_viewers = max(0, _clean_viewers - 1)
+                    else:
+                        _full_viewers = max(0, _full_viewers - 1)
         self.send_error(404)
 
     def do_POST(self) -> None:
@@ -2043,12 +2080,17 @@ def main() -> None:
                         help=f"turn frames 180 degrees; default {CAMERA_ROTATE} for a webcam, 0 for a video file")
     parser.add_argument("--record", action="store_true",
                         help="save every frame with a detection and its grips to grip_runs/live_<time>/ for pick_review.py")
+    parser.add_argument("--max-fps", type=float, default=0.0,
+                        help="cap detector loop frame rate to leave GPU/CPU headroom for the touchscreen (0 = uncapped)")
+    parser.add_argument("--stream-width", type=int, default=0,
+                        help="downscale /stream?view=clean MJPEG output to this width in px (0 = keep view width 640)")
     args = parser.parse_args()
     camera_size = None if args.camera_size == "default" else tuple(int(v) for v in args.camera_size.lower().split("x"))
     rotate = args.rotate if args.rotate is not None else (CAMERA_ROTATE if args.source.isdigit() else 0)   # the Orbbec: 0
     load_settings()
-    global _exit_on_camera_loss
+    global _exit_on_camera_loss, _stream_width
     _exit_on_camera_loss = args.exit_on_camera_loss
+    _stream_width = max(0, int(args.stream_width))
     if args.model:
         import detector_models
         name = detector_models.selected() if args.model == "selected" else args.model
@@ -2108,7 +2150,7 @@ def main() -> None:
         if args.record:
             import pick_record
             recorder = pick_record.Recorder()
-        threading.Thread(target=run_video, args=(args.source, model_id, predict, title, note, camera_size, recorder, rotate == 180), daemon=True).start()
+        threading.Thread(target=run_video, args=(args.source, model_id, predict, title, note, camera_size, recorder, rotate == 180, max(0.0, float(args.max_fps))), daemon=True).start()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"http://{args.host}:{args.port}", flush=True)
     server.serve_forever()

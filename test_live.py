@@ -226,3 +226,35 @@ class RobotOverlayTest(unittest.TestCase):
             self.assertGreater(int(img2.sum()), 0)
         finally:
             belt_tracker.H = old_h
+
+
+class StreamOptimizationTest(unittest.TestCase):
+    def test_lazy_encode_and_clean_stream_downscale(self):
+        import cv2
+        import numpy as np
+        old_full, old_clean, old_sw = live._full_viewers, live._clean_viewers, live._stream_width
+        old_j, old_jc = live._jpeg, live._jpeg_clean
+        try:
+            live._jpeg = live._jpeg_clean = None
+            live._full_viewers = 0
+            live._clean_viewers = 1
+            live._stream_width = 320
+            full = np.full((400, 1280, 3), 50, np.uint8)
+            clean = np.full((400, 640, 3), 120, np.uint8)
+            # First publish populates both (cold cache), clean downscaled to 320x200
+            live.publish(full, clean=clean)
+            dec = cv2.imdecode(np.frombuffer(live._jpeg_clean, np.uint8), cv2.IMREAD_COLOR)
+            self.assertEqual(dec.shape[:2], (200, 320))
+            first_full = live._jpeg
+            # Second publish with 0 full viewers skips re-encoding full stream, updates clean
+            full2 = np.full((400, 1280, 3), 200, np.uint8)
+            clean2 = np.full((400, 640, 3), 210, np.uint8)
+            live.publish(full2, clean=clean2)
+            self.assertIs(live._jpeg, first_full)
+            # With a full viewer attached, full stream updates immediately
+            live._full_viewers = 1
+            live.publish(full2, clean=clean2)
+            self.assertIsNot(live._jpeg, first_full)
+        finally:
+            live._full_viewers, live._clean_viewers, live._stream_width = old_full, old_clean, old_sw
+            live._jpeg, live._jpeg_clean = old_j, old_jc
