@@ -72,6 +72,8 @@ class AnswersTest(unittest.TestCase):
         self.assertEqual(a.reply("Number: "), f"{ctl.ATTACHMENTS.index(ctl.PneumaticGripper) + 1}\n")
         self.assertIsNone(a.reply("Number: "))
         self.assertEqual(a.reply("Have the gripper fingers been swapped since the last run? [y/N] "), "y\n")
+        self.assertEqual(a.reply("Run the start check (edges and belt middle)? [y/N] "), "n\n")
+        self.assertEqual(robot_panel.Answers(swapped=False, belt_pct=40, check=True).reply("Run the start check (edges and belt middle)? [y/N] "), "y\n")
         self.assertEqual(a.reply("Conveyor speed 0-100 % (Enter = off): "), "40\n")
         self.assertIsNone(a.reply("Conveyor speed 0-100 % (Enter = off): "))
 

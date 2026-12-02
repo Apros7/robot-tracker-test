@@ -104,3 +104,33 @@ class OthersTest(unittest.TestCase):
         piece = bar(200, 100, 200, 8, 30)
         far = bar(200, 300, 40, 40, 0)
         self.assertEqual(grip.choose(piece)["grip"], grip.choose(piece, obstacles=[far])["grip"])
+
+
+class HeavySideTest(unittest.TestCase):
+    def test_spoon_wide_bowl_beats_thin_handle(self):
+        # Spoon along +x: thin handle on left (x 100..200, 10 mm wide), wide bowl on right (x 200..260, 44 mm wide)
+        poly = np.array([
+            [100, 195], [200, 195], [200, 178], [260, 178],
+            [260, 222], [200, 222], [200, 205], [100, 205],
+        ], dtype=np.float32)
+        g = grip.choose(poly)["grip"]
+        self.assertIsNotNone(g)
+        a = np.radians(g["angle_deg"])
+        # Vector heavy_side * (cos a, sin a) MUST point toward +x (the wide bowl)!
+        self.assertGreater(g["heavy_side"] * np.cos(a), 0.7)
+
+    def test_off_center_bar_points_toward_longer_end(self):
+        # Uniform bar along +x (x 100..300), obstacle forces grip onto the left half -> +x side is heavier
+        piece = bar(200, 100, 200, 10, 0)
+        stone = bar(230, 124, 90, 26, 0)
+        g = grip.choose(piece, obstacles=[stone])["grip"]
+        self.assertIsNotNone(g)
+        self.assertLess(g["x_mm"], 180.0)
+        a = np.radians(g["angle_deg"])
+        self.assertGreater(g["heavy_side"] * np.cos(a), 0.7)
+
+    def test_symmetric_bar_gripped_at_center_is_zero(self):
+        piece = bar(200, 100, 140, 10, 0)
+        g = grip.choose(piece)["grip"]
+        self.assertIsNotNone(g)
+        self.assertEqual(g["heavy_side"], 0)

@@ -50,8 +50,8 @@ class Follower(bp.Picker):
         pass   # nothing is gripped here
 
     def wait_pose(self):
-        x_in, _ = self.cal.reach(bp.BELT_WIDTH_MM / 2, self.radius)
-        self.goto(x_in, bp.BELT_WIDTH_MM / 2, self.hover_mm, 0.0)
+        x_in, _ = self.cal.reach(self.cal.belt_width_mm / 2, self.radius)
+        self.goto(x_in, self.cal.belt_width_mm / 2, self.hover_mm, 0.0)
 
     def follow(self, pick, speed):
         w = self.target_w(pick)
@@ -118,12 +118,12 @@ class Follower(bp.Picker):
         Prints the prediction error in belt mm; s fits and saves W."""
         done, found = set(), []
         line = (bp.fetch() or {}).get("pick_line_mm")
-        span = self.cal.reach(bp.BELT_WIDTH_MM / 2, self.radius)
+        span = self.cal.reach(self.cal.belt_width_mm / 2, self.radius)
         if line is None or span is None or not span[0] <= line <= span[1]:
             print(f"! the tracker's pick line (belt x {line}) must be inside the reach "
                   f"({span and f'{span[0]:.0f} .. {span[1]:.0f}'}): change the pick distance on the page")
             return
-        self.goto(line, bp.BELT_WIDTH_MM / 2, self.hover_mm, 0.0)
+        self.goto(line, self.cal.belt_width_mm / 2, self.hover_mm, 0.0)
         while True:
             print("Waiting for cutlery. Ctrl-C stops.")
             pick, speed = bp.next_pick(done)
@@ -153,7 +153,7 @@ class Follower(bp.Picker):
             q = bp.jog_axes(self.c, pos, "xyw", self.walls)
             self.w = q["w"]
             real = self.cal.to_belt(q["x"], q["y"])
-            dx, dy = real[0] - line, real[1] - min(bp.BELT_WIDTH_MM, max(0.0, pick["y_mm"]))   # against the prediction, not the wall shift
+            dx, dy = real[0] - line, real[1] - min(self.cal.belt_width_mm, max(0.0, pick["y_mm"]))   # against the prediction, not the wall shift
             found.append({"dx": dx, "dy": dy, "speed": speed, "angle": pick.get("angle_deg"), "w": q["w"]})
             print(f"  object was {dx:+.1f} mm along, {dy:+.1f} mm across the belt from the prediction")
             n = len(found)

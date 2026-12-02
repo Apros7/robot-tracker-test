@@ -82,10 +82,11 @@ class Answers:
     """Replies to belt_pick.py's questions, each answered once. `reply(pending)` takes the output line
     still being written (a prompt has no newline yet) and returns what to type, or None."""
 
-    def __init__(self, swapped, belt_pct, attachment=PANEL_ATTACHMENT):
+    def __init__(self, swapped, belt_pct, attachment=PANEL_ATTACHMENT, check=False):
         self.prompts = (
             ("attachment", lambda t: t.rstrip().endswith("Number:"), f"{ctl.ATTACHMENTS.index(attachment) + 1}\n"),
             ("fingers", lambda t: "swapped since the last run?" in t, "y\n" if swapped else "n\n"),
+            ("check", lambda t: "Run the start check" in t, "y\n" if check else "n\n"),
             ("belt", lambda t: t.startswith("Conveyor speed"), f"{int(belt_pct)}\n"),
         )
         self.done = set()
@@ -416,9 +417,13 @@ class Panel:
         self._push_pose(active=False)
         if not self._release():   # belt_pick needs the robot and Uno ports
             return self._send(msg="! robot didn't confirm its acceleration reset (M502): power-cycle it before Start")
-        answers = Answers(bool(cmd.get("swapped")), max(0, min(100, int(cmd.get("belt", 0)))))
+        answers = Answers(bool(cmd.get("swapped")), max(0, min(100, int(cmd.get("belt", 0)))),
+                          check=bool(cmd.get("check", False)))
         master, slave = pty.openpty()
-        self.proc = subprocess.Popen([self.python, "-u", str(self.script)], cwd=self.script.parent,
+        argv = [self.python, "-u", str(self.script)]
+        if cmd.get("push_edges"):
+            argv.append("--push-edges")
+        self.proc = subprocess.Popen(argv, cwd=self.script.parent,
                                      stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
                                      env=dict(os.environ, PYTHONUNBUFFERED="1"))
         os.close(slave)
@@ -465,6 +470,10 @@ class Panel:
         os.close(master)
         if self.stats:
             self.stats.end_run(code)
+        try:
+            urllib.request.urlopen(urllib.request.Request(LIVE + "/sort_record/stop", method="POST", data=b"{}"), timeout=2).read()
+        except Exception:
+            pass
         self._load_floor()
         self._send(height_mode=False, msg=self.msg if self.msg.startswith("!") else f"belt_pick.py ended (exit {code})")
 

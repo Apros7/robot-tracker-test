@@ -248,6 +248,46 @@ class BeltTrackerTest(unittest.TestCase):
         self.assertAlmostEqual(predicted[0], 20 + speed * coast_t, delta=30)
         self.assertAlmostEqual(predicted[1], 200.0, delta=20)
 
+    def test_fast_belt_verifies_in_three_frames_and_across_empty_gap(self):
+        # 400 mm/s belt at 5 fps (dt = 0.2 s, 80 mm/frame): verify fast trust & gap persistence
+        speed, dt = 400.0, 0.20
+        t = 0.0
+        for step in range(4):
+            t = step * dt
+            belt_tracker.update(t, belt_tracker.to_pixels([[50.0 + speed * t, 120.0]]))
+        self.assertEqual(len(belt_tracker.pick_plan()), 1)
+        self.assertAlmostEqual(belt_tracker.belt_speed, speed, delta=1.0)
+        # Empty-belt gap: history clears, belt_speed clears, but _last_speed remembers steady belt speed!
+        t_gap = t + 10.0
+        belt_tracker.update(t_gap, np.zeros((0, 2), np.float32))
+        self.assertEqual(belt_tracker.history, {})
+        # Next object on 400 mm/s belt: Frame 1 -> Frame 2 promotes immediately, Frame 3 is trusted!
+        for k in range(3):
+            tk = t_gap + (k + 1) * dt
+            belt_tracker.update(tk, belt_tracker.to_pixels([[40.0 + speed * k * dt, 180.0]]))
+            if k == 1:
+                self.assertEqual(len(belt_tracker.history), 1)  # promoted on Frame 2!
+        self.assertEqual(len(belt_tracker.pick_plan()), 1)      # trusted on Frame 3 (0.40 s)!
+        # A 1-frame or 2-frame blip still is NOT trusted
+        belt_tracker.update(t_gap + 5 * dt, belt_tracker.to_pixels([[200.0, 50.0]]))
+        self.assertEqual(len(belt_tracker.pick_plan()), 1)
+
+    def test_backward_glitch_cannot_poison_belt_speed(self):
+        # An upstream/backward motion (-100 mm/s) must never become a track or poison _last_speed!
+        dt = 0.15
+        for step in range(6):
+            belt_tracker.update(step * dt, belt_tracker.to_pixels([[300.0 - 100.0 * step * dt, 100.0]]))
+        self.assertEqual(belt_tracker.history, {})
+        self.assertIsNone(belt_tracker.belt_speed)
+        # Immediately followed by a real downstream item (+350 mm/s): tracked & picked normally!
+        t0 = 2.0
+        for step in range(4):
+            belt_tracker.update(t0 + step * dt, belt_tracker.to_pixels([[40.0 + 350.0 * step * dt, 150.0]]))
+        self.assertEqual(len(belt_tracker.pick_plan()), 1)
+        self.assertGreater(belt_tracker.belt_speed, 300.0)
+
+
+
 
 class GripPlanTest(unittest.TestCase):
     def setUp(self):
@@ -311,3 +351,12 @@ class GripPlanTest(unittest.TestCase):
         outline = belt_tracker._outline_mm(pred)
         self.assertEqual(outline.shape, (4, 2))
         np.testing.assert_allclose(outline.mean(axis=0), belt_tracker.to_belt_mm(np.float32([[100.0, 100.0]]))[0], atol=1e-3)
+
+    def test_small_wire_under_40x20_mm_is_marked_too_small(self):
+        self.assertTrue(belt_tracker.is_too_small((35.0, 12.0)))   # < 40 and < 20 -> ignore
+        self.assertFalse(belt_tracker.is_too_small((45.0, 10.0)))  # >= 40 -> keep
+        self.assertFalse(belt_tracker.is_too_small((35.0, 22.0)))  # >= 20 on short side -> keep
+        info = self.info()
+        info["plan"][1]["size_mm"] = (32.0, 11.0)
+        belt_tracker._apply_grips(info)
+        self.assertEqual(info["plan"][1]["grip_status"], "too_small")

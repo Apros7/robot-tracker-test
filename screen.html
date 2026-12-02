@@ -1,8 +1,9 @@
 <!doctype html>
 <!-- Touchscreen front page (kiosk.py opens it as a file; live.py on 127.0.0.1:8770 gives the image and /stats).
      Front page, for the people at the line: status, the camera (tap: camera only / with the prediction
-     panel), today's and this run's numbers (statsUpdate from kiosk.py: line_stats.LineStats), belt and
-     detector figures (live.py /stats), recent activity, and the action bar: Robot controls, Start sorting
+     panel), Picked and Picks / detected for the period picked in the dropdown (Today, This week,
+     This month; statsUpdate from kiosk.py: line_stats.LineStats "periods") with Picks per minute of the
+     running sort between them, and the action bar: Robot controls, Start sorting
      (asks fingers swapped? and the belt speed, then runs belt_pick.py through robot_panel) and STOP
      (Ctrl-C to belt_pick.py / belt_follow.py via robot_stop.py; always on top, also over the controls).
      Robot controls (a sheet over the page): gripper Open / Close, Home (asks first), X/Y and Z jog,
@@ -82,8 +83,17 @@
     background: var(--surface); color: var(--ink); font-size: 32px; font-weight: 900; }
   .offline small { font-size: 23px; font-weight: 400; color: var(--muted); }
 
-  .head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: -10px; }
-  .head .muted { font-size: 22px; color: var(--muted); }
+  .period { position: relative; align-self: flex-start; margin-bottom: -10px; }
+  .period > button { display: flex; align-items: center; gap: 12px; height: 60px; padding: 0 24px; border: 0; border-radius: 999px;
+    background: var(--surface); color: var(--ink); font-size: 25px; font-weight: 700; }
+  .period > button svg.i { font-size: 24px; color: var(--muted); transform: rotate(90deg); transition: transform .15s; }
+  .period.open > button svg.i { transform: rotate(-90deg); }
+  .period ul { position: absolute; left: 0; top: 70px; z-index: 5; min-width: 300px; margin: 0; padding: 8px; list-style: none;
+    background: var(--white); border: 1px solid var(--line); border-radius: 22px; box-shadow: 0 12px 32px rgba(14, 26, 20, .12); }
+  .period li { display: flex; align-items: center; justify-content: space-between; height: 72px; padding: 0 20px; border-radius: 14px;
+    font-size: 26px; font-weight: 700; color: var(--ink-soft); }
+  .period li.on { background: var(--mint); color: var(--green-dark); }
+  .period li svg.i { font-size: 26px; visibility: hidden; } .period li.on svg.i { visibility: visible; }
   .figures { flex: none; display: grid; grid-template-columns: repeat(3, 1fr); }
   .fig { display: flex; flex-direction: column; gap: 4px; padding: 6px 0 6px 32px; border-left: 1px solid var(--line); }
   .fig:first-child { padding-left: 0; border-left: 0; }
@@ -92,19 +102,6 @@
   .fig span { font-size: 25px; font-weight: 700; color: var(--ink-soft); margin-top: 8px; }
   .fig em { font-style: normal; font-size: 21px; color: var(--muted); }
   .fig em b { color: var(--ink); }
-  .meta { flex: none; margin: 0; padding: 22px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
-    font-size: 23px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px 28px; }
-  .meta b { color: var(--ink); font-weight: 900; margin-left: 6px; }
-  .meta b small { font-size: 18px; color: var(--muted); font-weight: 700; margin-left: 3px; }
-  .activity { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; gap: 10px; }
-  .activity ul { list-style: none; margin: 0; padding: 0; overflow: hidden; }
-  .activity li { display: flex; align-items: center; gap: 18px; padding: 13px 0; font-size: 24px; color: var(--ink-soft); }
-  .activity li + li { border-top: 1px solid var(--line); }
-  .activity li time { color: var(--faint); width: 92px; flex: none; font-size: 22px; }
-  .activity li .k { width: 10px; height: 10px; border-radius: 50%; flex: none; background: var(--faint); }
-  .activity li.pick .k { background: var(--green); } .activity li.skip .k { background: #f79009; }
-  .activity li.stop .k, .activity li.alarm .k { background: var(--red); } .activity li.start .k { background: var(--ink); }
-  .activity .empty { font-size: 23px; color: var(--faint); padding: 10px 0; }
 
   /* ---------- action bar (always on top, STOP always reachable) ---------- */
   .actions { position: fixed; left: 0; right: 0; bottom: 0; height: var(--bar); z-index: 20; display: grid; grid-template-columns: 230px 1fr 300px; gap: 16px;
@@ -156,8 +153,18 @@
   .btn:active { transform: translateY(1px); background: var(--surface); }
   .btn:disabled { opacity: .45; }
   .btn.danger { color: var(--red-dark); border-color: #f4c7c3; }
+  .btn.warn { color: var(--amber); border-color: var(--amber); }
+  .btn.yes { background: var(--green); border-color: var(--green); color: #fff; }
   .btn.rec { background: var(--red); border-color: var(--red); color: #fff; }
   .btn.wide { grid-column: span 2; }
+  .belt-admin { display: flex; flex-direction: column; gap: 14px; padding-top: 16px; border-top: 1px solid var(--line); }
+  .belt-admin.on { padding: 20px; border-radius: 18px; border: 2px solid var(--amber); background: var(--amber-soft); }
+  .belt-admin.on .note { color: var(--amber); font-weight: 700; }
+  .steprow { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  .stepbtn { height: 76px; border-radius: 999px; border: 1px solid rgba(14, 26, 20, .16); background: var(--white); font-size: 24px; font-weight: 900; color: var(--ink); }
+  .stepbtn.on { background: var(--amber); border-color: var(--amber); color: #fff; }
+  .jogcam { border-radius: 18px; overflow: hidden; background: #0e1a14; border: 2px solid var(--green); }
+  .jogcam img { width: 100%; display: block; aspect-ratio: 16 / 10; object-fit: contain; }
   .note { font-size: 22px; color: var(--muted); line-height: 1.4; }
   .modelrow { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 22px 26px; border-radius: 18px; border: 1px solid var(--line);
     background: var(--white); text-align: left; }
@@ -264,25 +271,26 @@
   <div class="banner" id="banner" hidden><svg class="i"><use href="#i-alert"/></svg><span id="bannerText"></span></div>
 
   <div class="camera" id="camera">
-    <img id="view" alt="" src="http://127.0.0.1:8770/stream?view=clean" draggable="false">
+    <img id="view" alt="" src="http://127.0.0.1:8770/frame?view=clean" draggable="false">
     <span class="rec" id="recTag" hidden>Recording</span>
     <div class="offline" id="offline" hidden>Camera offline<small>Reconnecting automatically</small></div>
     <span id="modelTag" hidden></span><span id="camHint" hidden></span>
   </div>
 
-  <div class="head"><span class="eyebrow" id="kpiTitle">Today</span><span class="muted" id="runInfo"></span></div>
+  <div class="period" id="period">
+    <button id="periodBtn"><span id="periodText">Today</span><svg class="i"><use href="#i-chev"/></svg></button>
+    <ul id="periodList" hidden>
+      <li data-period="today">Today<svg class="i"><use href="#i-check"/></svg></li>
+      <li data-period="week">This week<svg class="i"><use href="#i-check"/></svg></li>
+      <li data-period="month">This month<svg class="i"><use href="#i-check"/></svg></li>
+    </ul>
+  </div>
   <section class="figures">
-    <div class="fig"><strong id="kPicks">0</strong><span>Picked</span><em class="today">Today <b id="kPicksToday">0</b></em></div>
-    <div class="fig"><strong id="kRate">&ndash;</strong><span>Per minute</span><em id="kRateSub">while sorting</em></div>
-    <div class="fig"><strong id="kObjects">0</strong><span>Detected</span><em class="today">Today <b id="kObjectsToday">0</b></em></div>
+    <div class="fig"><strong id="kPicks">0</strong><span>Picked</span></div>
+    <div class="fig"><strong id="kRate">&ndash;</strong><span>Picks per minute</span></div>
+    <div class="fig"><strong id="kShare">&ndash;</strong><span>Picks/Detected</span></div>
   </section>
-  <p class="meta"><span>Picked share<b id="kShare">&ndash;</b></span><span>Belt<b id="mBelt">&ndash;</b></span><span>Skipped<b id="mSkipped">0</b></span><span>Sorting today<b id="mTime">0:00</b></span><span id="kShareToday" hidden></span><span id="mFps" hidden></span></p>
-
-  <section class="activity">
-    <span class="eyebrow">Activity</span>
-    <ul id="events"></ul>
-    <div class="empty" id="eventsEmpty">No activity yet today.</div>
-  </section>
+  <span id="mFps" hidden></span>
 </main>
 
 <!-- ================= robot controls ================= -->
@@ -294,6 +302,9 @@
 
   <div class="card">
     <h2>Robot</h2>
+    <div class="jogcam" id="jogCamBox" hidden>
+      <img id="jogCam" alt="Robot coordinate check camera">
+    </div>
     <div class="jog" id="jogArea">
       <div class="gripcol">
         <button class="key txt" type="button" data-grip="0"><svg class="i"><use href="#i-open"/></svg>Open</button>
@@ -318,16 +329,42 @@
     </div>
     <div class="readout"><span id="pos">Position unknown &middot; press Home</span></div>
     <div id="panelMsg"></div>
+    <div class="belt-admin" id="beltAdmin" hidden>
+      <div class="note" id="beltNote"></div>
+      <div class="btnrow" id="beltAdminRow">
+        <button class="btn" id="coordCheckBtn" type="button">Camera coord check</button>
+        <button class="btn warn" id="beltOverrideBtn" type="button">Override belt limit</button>
+      </div>
+      <div id="beltOverrideControls" hidden>
+        <div class="steprow" style="margin-bottom: 14px">
+          <button class="stepbtn on" type="button" data-step="10">10 mm</button>
+          <button class="stepbtn" type="button" data-step="2">2 mm</button>
+          <button class="stepbtn" type="button" data-step="1">1 mm</button>
+        </div>
+        <div class="btnrow">
+          <button class="btn yes" id="beltSetBtn" type="button">Set belt here</button>
+          <button class="btn" id="beltCancelBtn" type="button">Cancel override</button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <div class="card" id="admin" hidden>
-    <h2>Training data</h2>
+    <h2>Experimental</h2>
+    <div class="btnrow">
+      <button class="btn warn wide" id="pushTestBtn" type="button"><svg class="i"><use href="#i-play"/></svg>Push test sorting (+5 mm edges)</button>
+    </div>
+    <div class="note">Pushes items close to either belt edge at 5 mm above the belt (middle of object); picks middle items normally.</div>
+    <h2 style="margin-top: 8px">Training data</h2>
     <div class="btnrow">
       <button class="btn" id="recBtn" type="button"><svg class="i"><use href="#i-rec"/></svg><span>Record</span></button>
       <button class="btn" id="uploadBtn" type="button"><svg class="i"><use href="#i-upload"/></svg>Upload</button>
     </div>
     <div class="note" id="recMsg"></div>
     <div class="note" id="uploadMsg"></div>
+    <h2 style="margin-top: 8px">Crop area</h2>
+    <button class="modelrow" id="cropBtn" type="button"><div><b id="cropVal">&hellip;</b><span id="cropSub">Tap to edit detection &amp; recording crop</span></div><svg class="i"><use href="#i-chev"/></svg></button>
+    <div class="note" id="cropMsg"></div>
     <h2 style="margin-top: 8px">Detector model</h2>
     <button class="modelrow" id="modelBtn" type="button"><div><b id="modelName">&hellip;</b><span id="modelSub">Tap to choose another model</span></div><svg class="i"><use href="#i-chev"/></svg></button>
     <div class="note" id="modelMsg"></div>
@@ -362,6 +399,13 @@
     <div class="row"><button class="big yes" type="button" id="homeYes">Home</button><button class="big no" type="button" data-close>Cancel</button></div>
   </div>
 </div>
+<div class="dialog" id="beltDlg" hidden>
+  <div class="box">
+    <h2>Set new belt height?</h2>
+    <p id="beltDlgText">Save the current Z position as the belt surface.</p>
+    <div class="row"><button class="big yes" type="button" id="beltYes">Save</button><button class="big no" type="button" data-close>Cancel</button></div>
+  </div>
+</div>
 <div class="dialog" id="fingersDlg" hidden>
   <div class="box">
     <h2>Were the gripper fingers changed?</h2>
@@ -369,6 +413,17 @@
     <div class="row">
       <button class="big" type="button" data-swapped="1">Yes</button>
       <button class="big" type="button" data-swapped="0">No</button>
+    </div>
+    <button class="big no" type="button" data-close>Cancel</button>
+  </div>
+</div>
+<div class="dialog" id="checkDlg" hidden>
+  <div class="box">
+    <h2>Run the start check?</h2>
+    <p>Yes: moves side-to-side over both belt edges and the middle first. No: goes straight to waiting position.</p>
+    <div class="row">
+      <button class="big" type="button" data-check="1">Yes, run check</button>
+      <button class="big yes" type="button" data-check="0">No, go wait</button>
     </div>
     <button class="big no" type="button" data-close>Cancel</button>
   </div>
@@ -437,7 +492,7 @@
 </div>
 <div class="dialog" id="recDlg" hidden>
   <div class="box" style="gap: 26px">
-    <h2>Record this area?</h2>
+    <h2 id="recDlgTitle">Record this area?</h2>
     <p id="recDlgNote">Only the green rectangle is saved and uploaded.</p>
     <div id="recPic"><img id="recImg" alt=""><div id="recRect" hidden></div></div>
     <div class="row" id="recAsk">
@@ -545,12 +600,26 @@ tick(); setInterval(tick, 5000);
 // ---- camera: the clean view (outlines only, live.py /stream?view=clean); a tap switches to the full
 // engineering image (labels, grid, pick line and the prediction panel) and back ----
 let fullView = false;
-const streamUrl = () => LIVE + "/stream?" + (fullView ? "" : "view=clean&") + Date.now();
+const FRAME_MS = 400;   // 2.5 fps single-JPEG refresh (avoids WebKit2GTK MJPEG 280% CPU spin)
+const frameUrl = (cleanOnly = false) => LIVE + "/frame?" + ((cleanOnly || !fullView) ? "view=clean&" : "") + Date.now();
+let viewTimer = null, viewBusy = false;
+function pumpView() {
+  clearTimeout(viewTimer);
+  if (viewBusy) return;
+  viewBusy = true;
+  const img = new Image();
+  const next = () => { viewBusy = false; viewTimer = setTimeout(pumpView, FRAME_MS); };
+  img.onload = () => { view.src = img.src; next(); };
+  img.onerror = () => { viewBusy = false; viewTimer = setTimeout(pumpView, 1500); };
+  img.src = frameUrl(false);
+}
+pumpView();
 onPress($("#camera"), () => {
   fullView = !fullView;
   $("#camera").classList.toggle("full", fullView);
   $("#camHint").textContent = fullView ? "Tap for camera" : "Tap for details";
-  view.src = streamUrl();
+  viewBusy = false;
+  pumpView();
 });
 
 // ---- robot controls sheet ----
@@ -558,6 +627,7 @@ function setMenu(open) {
   menu.hidden = !open;
   $("#menuBtn").classList.toggle("on", open);
   if (open) panel({cmd: "state"});
+  else if (state.coord_check) { setJogCam(false); panel({cmd: "coord_check", enabled: false}); }
 }
 onPress($("#menuBtn"), () => setMenu(menu.hidden));
 onPress($("#menuClose"), () => setMenu(false));
@@ -592,27 +662,73 @@ document.querySelectorAll("[data-close]").forEach((b) => onPress(b, closeDialogs
 onPress($("#homeBtn"), () => { if (!state.running) show("homeDlg"); });
 onPress($("#homeYes"), () => { closeDialogs(); panel({cmd: "home"}); });
 document.querySelectorAll("[data-grip]").forEach((b) => onPress(b, () => panel({cmd: "grip", close: b.dataset.grip === "1"})));
+let jogStep = 10;
+function setJogStep(mm) {
+  jogStep = mm;
+  document.querySelectorAll("[data-step]").forEach((b) => b.classList.toggle("on", Number(b.dataset.step) === mm));
+}
+document.querySelectorAll("[data-step]").forEach((b) => onPress(b, () => setJogStep(Number(b.dataset.step)), 200));
+let jogCamOn = false, jogTimer = null;
+function pumpJogCam() {
+  clearTimeout(jogTimer);
+  if (!jogCamOn) return;
+  const img = new Image();
+  img.onload = () => { if (jogCamOn) { $("#jogCam").src = img.src; jogTimer = setTimeout(pumpJogCam, FRAME_MS); } };
+  img.onerror = () => { if (jogCamOn) jogTimer = setTimeout(pumpJogCam, 1500); };
+  img.src = frameUrl(true);
+}
+function setJogCam(on) {
+  $("#jogCamBox").hidden = !on;
+  jogCamOn = on;
+  clearTimeout(jogTimer);
+  if (on) pumpJogCam();
+  else $("#jogCam").removeAttribute("src");
+}
+onPress($("#coordCheckBtn"), () => {
+  const next = !state.coord_check;
+  setJogCam(next);
+  panel({cmd: "coord_check", enabled: next});
+});
+onPress($("#beltOverrideBtn"), () => panel({cmd: "belt_override", enabled: true}));
+onPress($("#beltCancelBtn"), () => { setJogStep(10); panel({cmd: "belt_override", enabled: false}); });
+onPress($("#beltSetBtn"), () => {
+  if (!state.pos) return;
+  const z = state.pos[2];
+  $("#beltDlgText").textContent = `Save Z ${z.toFixed(1)} as the new belt height? Lowest jog will become Z ${(z + 5).toFixed(0)} and the robot will lift 5 mm.`;
+  show("beltDlg");
+});
+onPress($("#beltYes"), () => { closeDialogs(); setJogStep(10); panel({cmd: "set_belt"}); });
 document.querySelectorAll("[data-axis]").forEach((b) => onPress(b, () => {
-  panel({cmd: "jog", axis: b.dataset.axis, dir: Number(b.dataset.dir)});
+  const step = state.belt_override ? jogStep : 10;
+  panel({cmd: "jog", axis: b.dataset.axis, dir: Number(b.dataset.dir), step});
 }, 250));
 
-// ---- start belt_pick.py: fingers changed? then the belt speed ----
-let swapped = false;
+// ---- start belt_pick.py: fingers changed? -> start check? -> belt speed ----
+let swapped = false, runCheck = false, pushEdges = false;
 const speed = $("#speed");
 try { const saved = localStorage.getItem("beltSpeed"); if (saved !== null) speed.value = saved; } catch (err) {}
 function showSpeed() { $("#speedVal").textContent = `${speed.value} %`; }
 speed.addEventListener("input", showSpeed);
 showSpeed();
-onPress($("#startBtn"), () => { if (!state.running && !state.busy) show("fingersDlg"); });
+onPress($("#startBtn"), () => { if (!state.running && !state.busy) { pushEdges = false; show("fingersDlg"); } });
+onPress($("#pushTestBtn"), () => {
+  if (state.running || state.busy) return;
+  swapped = false; runCheck = false; pushEdges = true;
+  show("speedDlg");
+});
 document.querySelectorAll("[data-swapped]").forEach((b) => onPress(b, () => {
   swapped = b.dataset.swapped === "1";
+  show("checkDlg");
+}));
+document.querySelectorAll("[data-check]").forEach((b) => onPress(b, () => {
+  runCheck = b.dataset.check === "1";
   show("speedDlg");
 }));
 onPress($("#goBtn"), () => {
   try { localStorage.setItem("beltSpeed", speed.value); } catch (err) {}
   closeDialogs();
   setMenu(false);
-  panel({cmd: "start", swapped, belt: Number(speed.value)});
+  panel({cmd: "start", swapped, check: runCheck, belt: Number(speed.value), push_edges: pushEdges});
 });
 document.querySelectorAll("[data-key]").forEach((b) => onPress(b, () => panel({cmd: "key", key: b.dataset.key}), 250));
 
@@ -622,11 +738,17 @@ let admin = false;
 function setAdmin(on) {
   admin = on;
   $("#admin").hidden = !on;
+  $("#beltAdmin").hidden = !on;
   $("#adminBtn").hidden = on;
   $("#exitAdminBtn").hidden = !on;
   $("#modeChip").textContent = on ? "Admin" : "Production";
   $("#modeChip").classList.toggle("admin", on);
-  if (on) { pollRecord(); modelsMsg({cmd: "list"}); wifiMsg({cmd: "status"}); }
+  if (on) { pollRecord(); modelsMsg({cmd: "list"}); wifiMsg({cmd: "status"}); panel({cmd: "state"}); }
+  else {
+    setJogStep(10);
+    if (state.belt_override) panel({cmd: "belt_override", enabled: false});
+    if (state.coord_check || jogCamOn) { setJogCam(false); panel({cmd: "coord_check", enabled: false}); }
+  }
 }
 let code = "";
 function showCode(msg = "") {
@@ -693,18 +815,47 @@ function showRecord() {
   $("#recMsg").textContent = rec.recording
     ? `Recording ${hms(rec.seconds)} · ${rec.saved} pictures · ${rec.free_gb} GB free`
     : (rec.message || (rec.folder ? `Last recording: ${rec.folder}` : "Saves 2 pictures per second of the chosen area."));
+  const dc = rec.detection_crop;
+  if ($("#cropVal")) {
+    $("#cropVal").textContent = dc ? `${dc[2] - dc[0]} × ${dc[3] - dc[1]} px` : (rec.view ? `No crop (${rec.view[0]} × ${rec.view[1]})` : "…");
+  }
+  if (!uploadRunning && rec.pending && !uploadLastMsg) {
+    const p = rec.pending;
+    $("#uploadMsg").textContent = p.files
+      ? `${p.files} picture${p.files === 1 ? "" : "s"} · ${p.mb.toFixed(1)} MB (${p.folders} recording${p.folders === 1 ? "" : "s"}) waiting to upload`
+      : "Nothing waiting to upload";
+  }
 }
-onPress($("#recBtn"), () => { if (rec.recording) recordCmd("/record/stop"); else openRecDlg(); }, 800);
+onPress($("#recBtn"), () => { uploadLastMsg = ""; if (rec.recording) recordCmd("/record/stop"); else openRecDlg(); }, 800);
 
 // Record asks first: a still picture (live.py /snapshot, the page's 640-wide view) with the rectangle
 // that will be saved (GET /record's record_crop: the last one drawn here, else the detection crop).
 // Edit: drag a new one on the picture. Record sends it; "Detection crop" goes back to the detection crop.
-let recCrop = null, recView = null, recEdited = false, recDrag = null;
+let recCrop = null, recView = null, recEdited = false, recDrag = null, recMode = "record";
 async function openRecDlg() {
   await pollRecord();
   if (!rec.view) { $("#recMsg").textContent = "The camera program is not answering: not recording"; return; }
+  recMode = "record";
   recCrop = rec.record_crop; recView = rec.view; recEdited = false; recDrag = null;
+  $("#recDlgTitle").textContent = "Record this area?";
+  $("#recGo2").textContent = "Record";
+  $("#recReset").textContent = "Detection crop";
   setRecEdit(false);
+  $("#recRect").hidden = true;
+  $("#recImg").onload = drawRecRect;
+  $("#recImg").src = LIVE + "/snapshot?t=" + Date.now();
+  show("recDlg");
+}
+async function openCropDlg() {
+  await pollRecord();
+  if (!rec.view) { $("#cropMsg").textContent = "The camera program is not answering"; return; }
+  recMode = "crop";
+  recCrop = rec.detection_crop ? rec.detection_crop.slice() : null;
+  recView = rec.view; recEdited = false; recDrag = null;
+  $("#recDlgTitle").textContent = "Detection & recording crop";
+  $("#recGo2").textContent = "Save";
+  $("#recReset").textContent = "No crop";
+  setRecEdit(true);
   $("#recRect").hidden = true;
   $("#recImg").onload = drawRecRect;
   $("#recImg").src = LIVE + "/snapshot?t=" + Date.now();
@@ -713,7 +864,13 @@ async function openRecDlg() {
 function setRecEdit(on) {
   $("#recPic").classList.toggle("editing", on);
   $("#recAsk").hidden = on; $("#recEditRow").hidden = !on;
-  $("#recDlgNote").textContent = on ? "Drag a corner or an edge of the rectangle, or drag across the picture for a new one." : "Only the green rectangle is saved and uploaded.";
+  if (recMode === "crop") {
+    $("#recDlgNote").textContent = recCrop
+      ? "Drag a corner or edge, draw a new box, or tap No crop. Saves both detection and recording crop."
+      : "No crop (full frame). Drag to draw a crop box, or tap Save.";
+  } else {
+    $("#recDlgNote").textContent = on ? "Drag a corner or an edge of the rectangle, or drag across the picture for a new one." : "Only the green rectangle is saved and uploaded.";
+  }
 }
 function drawRecRect() {
   const r = $("#recRect");
@@ -791,10 +948,29 @@ document.addEventListener("mousemove", recMove);
 document.addEventListener("touchend", recUp);
 document.addEventListener("touchcancel", recUp);
 document.addEventListener("mouseup", recUp);
+onPress($("#cropBtn"), openCropDlg, 800);
 onPress($("#recEdit"), () => setRecEdit(true));
-onPress($("#recReset"), () => { recCrop = rec.detection_crop || [0, 0, ...recView]; recEdited = "reset"; drawRecRect(); });
-function recGo() {
+onPress($("#recReset"), () => {
+  if (recMode === "crop") {
+    recCrop = null; recEdited = "full"; drawRecRect();
+    $("#recDlgNote").textContent = "No crop selected (full frame). Tap Save to confirm.";
+  } else {
+    recCrop = rec.detection_crop || [0, 0, ...recView]; recEdited = "reset"; drawRecRect();
+  }
+});
+async function recGo() {
   closeDialogs();
+  if (recMode === "crop") {
+    const isFull = !recCrop || recEdited === "full" ||
+      (recView && recCrop[0] <= 0 && recCrop[1] <= 0 && recCrop[2] >= recView[0] && recCrop[3] >= recView[1]);
+    const val = isFull ? null : recCrop;
+    try {
+      await fetch(LIVE + "/settings", {method: "POST", cache: "no-store", body: JSON.stringify({crop: val, record_crop: val})});
+    } catch (err) {}
+    await pollRecord();
+    $("#cropMsg").textContent = val ? `Saved ${val[2] - val[0]} × ${val[3] - val[1]} px (detection + recording)` : "Saved: no crop (full frame)";
+    return;
+  }
   recordCmd("/record/start", recEdited === "reset" ? {crop: null} : recEdited ? {crop: recCrop} : {});
 }
 onPress($("#recGo"), recGo, 800);
@@ -806,9 +982,20 @@ onPress($("#uploadBtn"), () => {
   if (handlers().upload) handlers().upload.postMessage("upload");
   else $("#uploadMsg").textContent = "Upload only works on the touchscreen (kiosk.py)";
 }, 800);
+let uploadRunning = false, uploadLastMsg = "";
 function uploadUpdate(u) {
+  uploadRunning = !!u.running;
   $("#uploadBtn").disabled = u.running;
-  $("#uploadMsg").textContent = u.text || "";
+  uploadLastMsg = u.text || "";
+  $("#uploadMsg").textContent = uploadLastMsg;
+  if (!u.running) {
+    pollRecord().then(() => {
+      if (rec.pending && uploadLastMsg) {
+        const p = rec.pending;
+        $("#uploadMsg").textContent = p.files ? `${uploadLastMsg} · ${p.files} (${p.mb.toFixed(1)} MB) still waiting` : uploadLastMsg;
+      }
+    });
+  }
 }
 
 // ---- admin: detector model (kiosk.py lists models/ and switches; live_watch.sh restarts live.py) ----
@@ -969,12 +1156,30 @@ function panelUpdate(s) {
   document.querySelectorAll("#jogArea .key").forEach((b) => { b.disabled = locked; });
   const start = $("#startBtn");
   start.disabled = locked;
+  if ($("#pushTestBtn")) $("#pushTestBtn").disabled = locked;
   start.querySelector("use").setAttribute("href", s.running ? "#i-rec" : "#i-play");
   $("#pos").textContent = s.busy ? `${s.busy}…`
     : s.running ? "The robot is sorting · press STOP to end"
     : s.pos ? `X ${s.pos[0].toFixed(1)}    Y ${s.pos[1].toFixed(1)}    Z ${s.pos[2].toFixed(1)}`
     : "Position unknown · press Home";
   $("#panelMsg").textContent = s.msg && !s.msg.startsWith("!") ? s.msg : "";
+  const ov = !!s.belt_override;
+  if (!ov && jogStep !== 10) setJogStep(10);
+  const cc = !!s.coord_check && admin && !menu.hidden;
+  setJogCam(cc);
+  $("#beltAdmin").hidden = !admin;
+  $("#beltAdmin").classList.toggle("on", ov);
+  $("#beltAdminRow").hidden = ov;
+  $("#coordCheckBtn").classList.toggle("yes", cc);
+  $("#coordCheckBtn").textContent = cc ? "Hide coord check" : "Camera coord check";
+  $("#coordCheckBtn").disabled = locked;
+  $("#beltOverrideControls").hidden = !ov;
+  $("#beltOverrideBtn").disabled = locked;
+  $("#beltSetBtn").disabled = locked || !s.pos;
+  $("#beltCancelBtn").disabled = locked;
+  $("#beltNote").textContent = ov
+    ? "Belt limit OFF — jog Z down slowly until the fingertips touch the belt, then tap Set belt here."
+    : (s.belt_z != null ? `Saved belt: Z ${s.belt_z.toFixed(1)} · lowest jog Z ${s.floor_z.toFixed(0)}` : "No saved belt height (robot_cal.json missing)");
   // Problems (messages starting with "!") show in the banner, also with the controls closed.
   if (s.msg && s.msg.startsWith("!") && s.msg !== lastProblem) {
     banner(s.msg.slice(1).trim(), true, 30000);
@@ -995,42 +1200,43 @@ function showStartText() {
   const run = stats && stats.run;
   $("#startText").textContent = state.running ? `Sorting · ${hms(run && run.active ? run.elapsed_s : 0)}` : "Start sorting";
 }
+// Period dropdown (Today / This week / This month), remembered in localStorage "period"
+const PERIODS = {today: "Today", week: "This week", month: "This month"};
+let period = "today";
+try { const saved = localStorage.getItem("period"); if (saved in PERIODS) period = saved; } catch (err) {}
+function setPeriodOpen(open) {
+  $("#periodList").hidden = !open;
+  $("#period").classList.toggle("open", open);
+}
+function showPeriod() {
+  $("#periodText").textContent = PERIODS[period];
+  document.querySelectorAll("[data-period]").forEach((li) => li.classList.toggle("on", li.dataset.period === period));
+  const p = stats && stats.periods && stats.periods[period];
+  $("#kPicks").textContent = num(p ? p.picks : 0);
+  const run = stats && stats.run;
+  const rate = run && run.active ? run.rate_per_min : null;
+  $("#kRate").textContent = rate === null || rate === undefined ? "–" : rate.toFixed(1);
+  $("#kShare").innerHTML = !p || p.share === null || p.share === undefined ? "&ndash;" : `${p.share}<small>%</small>`;
+}
+onPress($("#periodBtn"), () => setPeriodOpen($("#periodList").hidden));
+document.querySelectorAll("[data-period]").forEach((li) => onPress(li, () => {
+  period = li.dataset.period;
+  try { localStorage.setItem("period", period); } catch (err) {}
+  setPeriodOpen(false);
+  showPeriod();
+}));
+document.addEventListener("touchstart", (e) => { if (!e.target.closest("#period")) setPeriodOpen(false); }, {capture: true, passive: true});
+document.addEventListener("mousedown", (e) => { if (!e.target.closest("#period")) setPeriodOpen(false); }, {capture: true});
 function statsUpdate(st) {
   stats = st;
-  const run = st.run, day = st.today;
-  $("#kpiTitle").textContent = run && run.active ? "This run" : run ? "Last run" : "Today";
-  $("#runInfo").textContent = run ? `${run.active ? "Started" : "Ran"} ${clockText(run.started)} · ${hms(run.elapsed_s)}` : "No run yet";
-  const r = run || {picks: day.picks, objects: day.objects, share: day.share, rate_per_min: null, skipped: day.skipped};
-  document.querySelectorAll(".fig .today").forEach((e) => { e.style.visibility = run ? "visible" : "hidden"; });
-  $("#kPicks").textContent = num(r.picks);
-  $("#kPicksToday").textContent = num(day.picks);
-  $("#kObjects").textContent = num(r.objects);
-  $("#kObjectsToday").textContent = num(day.objects);
-  $("#kRate").innerHTML = r.rate_per_min === null || r.rate_per_min === undefined ? "–" : `${r.rate_per_min.toFixed(1)}`;
-  $("#kRateSub").textContent = run && run.active ? "last 5 minutes" : "while sorting";
-  $("#kShare").innerHTML = r.share === null || r.share === undefined ? "–" : `${r.share} %`;
-  $("#kShareToday").textContent = day.share === null || day.share === undefined ? "–" : `${day.share} %`;
-  $("#mSkipped").textContent = num(r.skipped);
-  $("#mTime").textContent = hms(day.sorting_s);
-  const ul = $("#events");
-  ul.innerHTML = "";
-  for (const e of st.events.slice(0, 6)) {
-    const li = document.createElement("li");
-    li.className = e.kind;
-    li.innerHTML = "<time></time><span class='k'></span><span></span>";
-    li.querySelector("time").textContent = clockText(e.t);
-    li.lastChild.textContent = e.text;
-    ul.appendChild(li);
-  }
-  $("#eventsEmpty").hidden = st.events.length > 0;
+  showPeriod();
   showStartText();
 }
 
 // ---- live.py /stats: camera state, belt speed, detector rate. Reconnect the MJPEG stream when
 // live.py restarts or its camera drops: an ended stream fires no "error" in WebKit, so reload the
 // image once /stats is ready again after a gap ----
-function reconnect() { view.src = streamUrl(); }
-view.addEventListener("error", () => setTimeout(reconnect, 2000));
+function reconnect() { viewBusy = false; pumpView(); }
 let down = false;
 setInterval(async () => {
   let s = null;
@@ -1040,7 +1246,6 @@ setInterval(async () => {
   $("#offline").hidden = !(cameraDown || !s);
   if (!live.ready) down = true;
   else if (down) { down = false; reconnect(); }
-  $("#mBelt").innerHTML = live.belt_speed_mm_s ? `${Math.round(live.belt_speed_mm_s)}<small>mm/s</small>` : "–";
   $("#mFps").innerHTML = live.ready && live.fps ? `${live.fps.toFixed(1)}<small>fps</small>` : "–";
   $("#modelTag").textContent = live.model_id ? live.model_id.replace(/\+sam2\.1_t$/, " + SAM") : (live.message || "Detector");
   showStatus();
@@ -1048,6 +1253,7 @@ setInterval(async () => {
 
 showCode();
 showStatus();
+showPeriod();
 </script>
 </body>
 </html>

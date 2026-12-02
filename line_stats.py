@@ -1,19 +1,21 @@
 """Production numbers for the touchscreen's front page: picks, skips and objects detected, per sorting run
-(one belt_pick.py started from the screen) and per day. Stdlib only (kiosk.py, system python3).
+(one belt_pick.py started from the screen), per day, and summed for this week (from Monday) and this month. Stdlib only (kiosk.py, system python3).
 
 robot_panel.Panel feeds every line belt_pick.py prints (`line`), and calls `start_run` / `end_run`;
 kiosk.py passes live.py's /stats `objects_total` (belt_tracker.promoted_total) to `objects`, which
-counts only while a run is going, so "picked share" = picks / objects of the same time.
+counts only while a run is going, so "share" (the page's Efficiency) = picks / objects of the same time.
 What belt_pick.py prints and what it counts as:
   "id N: y ... pick line in ..."      an attempt on object N
   "  to drop-off ..."                 picked (the robot threw it out; the gripper can't tell whether
                                       it held the piece, so a grip that missed counts too)
-  "id N: <why>, skipped" / "  past the reach, skipped"   skipped, with SKIP_REASONS' short text
-Day totals are kept in FILE (line_stats.json) so they survive kiosk restarts, and start again at
-midnight. Runs started from a terminal are not seen.
+  "id N: <why>, skipped" / "  past the reach, skipped"   skipped
+Day totals are kept per date in FILE (line_stats.json, {"days": {"YYYY-MM-DD": {...}}}; the older one-day
+format {"date": ..., ...} is read too) so they survive kiosk restarts; a new date starts a new day. Days are
+never pruned (~100 bytes each). Runs started from a terminal are not seen.
 """
 from __future__ import annotations
 
+import datetime
 import json
 import re
 import time
@@ -22,25 +24,9 @@ from pathlib import Path
 
 FILE = Path(__file__).resolve().parent / "line_stats.json"
 RATE_WINDOW_S = 300.0     # pick rate over the last 5 minutes
-EVENTS = 30               # activity lines kept for the page
 SAVE_EVERY_S = 10.0
 ATTEMPT = re.compile(r"^id (\d+): y .* pick line in ")
 SKIP = re.compile(r"^id (\d+): (.*), skipped$")
-SKIP_REASONS = (          # (text in belt_pick's line, what the screen says)
-    ("past the reach", "Out of reach"),
-    ("outside the reach", "Out of reach"),
-    ("in time", "Too late"),
-    ("grip point", "No grip point"),
-    ("confidence", "Low confidence"),
-    ("wall", "Too close to the edge"),
-)
-
-
-def reason(text: str) -> str:
-    for key, short in SKIP_REASONS:
-        if key in text:
-            return short
-    return "Skipped"
 
 
 def blank_day(day: str) -> dict:
@@ -51,26 +37,37 @@ class LineStats:
     def __init__(self, path: Path = FILE, clock=time.time):
         self.path, self.clock = Path(path), clock
         try:
-            self.day = json.loads(self.path.read_text())
+            data = json.loads(self.path.read_text())
         except (OSError, ValueError):
-            self.day = blank_day(self._today())
+            data = {}
+        self.days = data.get("days") or ({data["date"]: data} if "date" in data else {})
         self.run = None
         self.current = None        # id of the object being picked
         self.last_objects = None   # live.py's objects_total last seen
-        self.events = deque(maxlen=EVENTS)
         self.saved_at = 0.0
         self._roll()
 
     def _today(self) -> str:
         return time.strftime("%Y-%m-%d", time.localtime(self.clock()))
 
+    @property
+    def day(self) -> dict:
+        return self.days[self._today()]
+
     def _roll(self) -> None:
-        if self.day.get("date") != self._today():
-            self.day = blank_day(self._today())
+        if self._today() not in self.days:
+            self.days[self._today()] = blank_day(self._today())
             self.save(force=True)
 
-    def _event(self, kind: str, text: str) -> None:
-        self.events.appendleft({"t": self.clock(), "kind": kind, "text": text})
+    def _totals(self, since: str) -> dict:
+        """Picks, skips and objects summed over the days from `since` (YYYY-MM-DD) to today."""
+        t = {"picks": 0, "skipped": 0, "objects": 0}
+        for date, d in self.days.items():
+            if since <= date <= self._today():
+                for k in t:
+                    t[k] += d.get(k, 0)
+        t["share"] = round(100.0 * t["picks"] / t["objects"]) if t["objects"] else None
+        return t
 
     def start_run(self) -> None:
         self._roll()
@@ -78,7 +75,6 @@ class LineStats:
                     "pick_times": deque(maxlen=2000), "exit": None}
         self.current = None   # last_objects stays: the idle polls set the baseline
         self.day["runs"] += 1
-        self._event("start", "Sorting started")
         self.save(force=True)
 
     def end_run(self, code=None) -> None:
@@ -86,7 +82,6 @@ class LineStats:
             return
         self.run["ended"], self.run["exit"] = self.clock(), code
         self.day["sorting_s"] += self.run["ended"] - self.run["started"]
-        self._event("stop", "Sorting stopped")
         self.save(force=True)
 
     def running(self) -> bool:
@@ -106,19 +101,17 @@ class LineStats:
             self.run["picks"] += 1
             self.day["picks"] += 1
             self.run["pick_times"].append(self.clock())
-            self._event("pick", f"Picked object {self.current}" if self.current else "Picked")
             self.current = None
         else:
             m = SKIP.match(text)
             if m:
-                oid, why = m.group(1), m.group(2)
+                oid = m.group(1)
             elif text.strip() == "past the reach, skipped":
-                oid, why = self.current, "past the reach"
+                oid = self.current
             else:
                 return
             self.run["skipped"] += 1
             self.day["skipped"] += 1
-            self._event("skip", f"Object {oid}: {reason(why)}")
             if oid == self.current:
                 self.current = None
         self.save()
@@ -141,7 +134,8 @@ class LineStats:
             self.save()
 
     def snapshot(self) -> dict:
-        """What the front page shows. rate_per_min is over the last RATE_WINDOW_S (or the run so far)."""
+        """What the front page shows. rate_per_min is over the last RATE_WINDOW_S (or the run so far);
+        periods = picks / skipped / objects / share (%) for today, this week (Monday on) and this month."""
         self._roll()
         now = self.clock()
         run = None
@@ -158,7 +152,11 @@ class LineStats:
         if self.running():
             day["sorting_s"] += now - self.run["started"]
         day["share"] = round(100.0 * day["picks"] / day["objects"]) if day["objects"] else None
-        return {"run": run, "today": day, "events": list(self.events)[:12]}
+        today = datetime.date.fromisoformat(self._today())
+        monday = today - datetime.timedelta(days=today.weekday())
+        periods = {"today": self._totals(today.isoformat()), "week": self._totals(monday.isoformat()),
+                   "month": self._totals(today.replace(day=1).isoformat())}
+        return {"run": run, "today": day, "periods": periods}
 
     def save(self, force: bool = False) -> None:
         if not force and self.clock() - self.saved_at < SAVE_EVERY_S:
@@ -166,7 +164,7 @@ class LineStats:
         self.saved_at = self.clock()
         try:
             tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self.day))
+            tmp.write_text(json.dumps({"days": self.days}))
             tmp.replace(self.path)
         except OSError as e:
             print("line stats not saved:", e, flush=True)

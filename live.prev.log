@@ -1,6 +1,8 @@
 /home/easysort/robot-tracker-test/.venv/lib/python3.10/site-packages/torch/__init__.py:1612: UserWarning: Please use the new API settings to control TF32 behavior, such as torch.backends.cudnn.conv.fp32_precision = 'tf32' or torch.backends.cuda.matmul.fp32_precision = 'ieee'. Old settings, e.g, torch.backends.cuda.matmul.allow_tf32 = True, torch.backends.cudnn.allow_tf32 = True, allowTF32CuDNN() and allowTF32CuBLAS() will be deprecated after Pytorch 2.9. Please see https://pytorch.org/docs/main/notes/cuda.html#tensorfloat-32-tf32-on-ampere-and-later-devices (Triggered internally at /opt/pytorch/aten/src/ATen/Context.cpp:80.)
   _C._set_float32_matmul_precision(precision)
+model blackbelt-v5-nano768-bt-s1: TensorRT FP16 engine loaded (model_fp16.engine)
 http://0.0.0.0:8770
 load extensions from /home/easysort/robot-tracker-test/.venv/lib/python3.10/site-packages/pyorbbecsdk/extensions
-model segmentation-m6ocb-1-rfdetr-seg-nano-t1 ready, source orbbec
-[2026-11-27 10:12:30] [WARNING] rf-detr - Model is not optimized for inference. Latency may be higher than expected. Create predictor = native_model.inference(...) and use predictor.predict(...). For a checkpoint, first load native_model = RFDETR.from_checkpoint(...).
+orbbec: colour (1280x800) + aligned depth (640x400) @ 30 fps
+model blackbelt-v5-nano768-bt-s1 [TRT-FP16] ready, source orbbec
+depth height map active (ref 2026-12-01_12-16-16, view (640, 400))

@@ -42,8 +42,10 @@ PICK_DISTANCE_MM = 427.0
 # Zero point for the pick distance, in camera pixels; None = the most downstream point the camera sees.
 PICK_ZERO_PX: tuple[float, float] | None = None
 PICK_LINE_MM = 900.0  # replaced by configure_camera() once the frame size is known
-MIN_SAMPLES = 5
-MATCH_GATE_MM = 40.0
+MIN_SAMPLES = 3
+MIN_SPEED_SAMPLES = 5     # require >=5 samples to override steady belt_speed (prevents +-25 mm/s 3-frame jitter!)
+MATCH_GATE_MM = 55.0
+LAST_SPEED_TTL_S = 180.0  # remember steady belt speed across empty-belt gaps for candidate matching
 FORGET_AFTER_S = 3.0
 # A coasting prediction outlives FORGET_AFTER_S until it is this far past the pick line, and
 # stays in snapshot()'s plan (so in /pick, with t_pick in the past) until then: the robot can
@@ -70,20 +72,34 @@ _next_id = itertools.count(1)
 # detected". An object that stops and moves again is promoted again, so it counts twice.
 promoted_total = 0
 belt_speed: float | None = None
+# Remembered steady belt speed (speed_mm_s, t) across empty-belt gaps so the next object
+# entering on a fast belt matches Frame 1 -> Frame 2 immediately instead of assuming vx = 0.
+_last_speed: tuple[float, float] | None = None
 # Entered belt speed. Used only until the moving object gives a measured one.
 manual_speed: float | None = None
 _frame_size: tuple[int, int] | None = None
 # Recent long-axis angles of each track's object, for a steady pickup rotation.
 _angles: dict[int, deque] = {}
 _sizes: dict[int, tuple[float, float]] = {}  # last measured (length, width) in mm
+_areas: dict[int, float] = {}                # last measured polygon area in mm^2
 lock = threading.Lock()
 # Below this length/width ratio an outline has no clear long axis.
 MIN_ELONGATION = 1.5
+# Ignore tiny wires/fragments where both dimensions are under 40 x 20 mm (4 cm x 2 cm).
+MIN_OBJ_LENGTH_MM = 40.0
+MIN_OBJ_WIDTH_MM = 20.0
+
+
+def is_too_small(size_mm) -> bool:
+    if not size_mm or len(size_mm) < 2:
+        return False
+    a, b = float(size_mm[0]), float(size_mm[1])
+    return max(a, b) < MIN_OBJ_LENGTH_MM and min(a, b) < MIN_OBJ_WIDTH_MM
 # Grip points (grip.choose, ~110 ms per outline) run in their own thread, once per track and again at
 # most every GRIP_REFRESH_S while it is seen. Per track: "grip" (the last grip found, as an offset
 # from the outline's centre: dx_mm, dy_mm, plus angle_deg, width_mm, thin), "tries" (outlines checked),
 # "busy" (queued), "t" (when last queued). An outline that fails keeps the last grip found.
-GRIP_REFRESH_S = 1.0
+GRIP_REFRESH_S = 0.7
 GRIP_GIVE_UP = 2          # this many outlines checked without any grip -> grip_status "none"
 _grips: dict[int, dict] = {}
 # Detection confidences of each track's object (all its sightings), for the mean in /pick ("conf").
@@ -93,15 +109,17 @@ _grip_jobs: queue.Queue = queue.Queue()
 
 def reset() -> None:
     """Clear tracks and the speed estimate. Used by tests and each live run."""
-    global belt_speed, _next_id, promoted_total
+    global belt_speed, _last_speed, _next_id, promoted_total
     with lock:
         history.clear()
         _candidates.clear()
         _angles.clear()
         _sizes.clear()
+        _areas.clear()
         _grips.clear()
         _confs.clear()
         belt_speed = None
+        _last_speed = None
         _next_id = itertools.count(1)
         promoted_total = 0
 
@@ -220,14 +238,29 @@ def shared_slope(tracks) -> float | None:
     """Belt speed (mm/s along x) fitted over all tracks at once: one slope, an offset per track.
 
     Tracks with fewer than MIN_SAMPLES samples or under 0.1 s are left out; None if none is left.
+    Trims single-frame partial-mask outliers (> 20 mm off a track's median pairwise slope) so one
+    glitchy mask cannot drag a steady belt speed off by 25%+.
     """
     num = den = 0.0
+    min_n = MIN_SPEED_SAMPLES if _last_speed is not None else MIN_SAMPLES
     for samples in tracks:
-        if len(samples) < MIN_SAMPLES or samples[-1][0] - samples[0][0] < 0.1:
+        if len(samples) < min_n or samples[-1][0] - samples[0][0] < 0.1:
             continue
         arr = np.array(samples, np.float64)
-        dt = arr[:, 0] - arr[:, 0].mean()
-        num += float(dt @ (arr[:, 1] - arr[:, 1].mean()))
+        ts, xs = arr[:, 0], arr[:, 1]
+        if len(arr) >= 5:
+            # Drop genuine single-frame partial-mask jumps (> 25 mm off OLS line) without touching normal noise
+            dt0 = ts - ts.mean()
+            den0 = float(dt0 @ dt0)
+            if den0 > 0:
+                v0 = float(dt0 @ (xs - xs.mean())) / den0
+                resid = np.abs((xs - xs.mean()) - v0 * dt0)
+                mad = 1.4826 * float(np.median(resid))
+                keep = resid <= max(25.0, 4.0 * mad)
+                if keep.sum() >= 3 and (ts[keep][-1] - ts[keep][0]) >= 0.1:
+                    ts, xs = ts[keep], xs[keep]
+        dt = ts - ts.mean()
+        num += float(dt @ (xs - xs.mean()))
         den += float(dt @ dt)
     return num / den if den > 0 else None
 
@@ -252,17 +285,52 @@ def _velocity(samples) -> tuple[float, float] | None:
     return float(np.polyfit(t, arr[:, 1], 1)[0]), float(np.polyfit(t, arr[:, 2], 1)[0])
 
 
+def _hint_speed(t: float) -> float | None:
+    """Best known belt speed (mm/s) for fast candidate matching & Frame-2 promotion: live speed,
+    manual speed, or the recently remembered steady belt speed across empty-belt gaps."""
+    s = _speed()
+    if s is not None:
+        return s
+    if _last_speed is not None and _last_speed[0] >= MOVE_MM_S and 0.0 <= (t - _last_speed[1]) <= LAST_SPEED_TTL_S:
+        return _last_speed[0]
+    return None
+
+
 def _predicted(samples, t: float, tracked: bool) -> tuple[float, float, float]:
     """Where a track or candidate should be at t (belt mm), and how far off a detection may be."""
     t_last, x_last, y_last = samples[-1]
+    dt = max(0.0, t - t_last)
     if tracked:
         velocity = _speed()
         if velocity is None:
-            velocity = (_velocity(samples) or (0.0, 0.0))[0]
-        gate = MATCH_GATE_MM if belt_speed else 3 * MATCH_GATE_MM
-        return x_last + velocity * (t - t_last), y_last, gate
-    vx, vy = _velocity(samples) or (0.0, 0.0)
-    return x_last + vx * (t - t_last), y_last + vy * (t - t_last), 3 * MATCH_GATE_MM
+            if len(samples) >= 2 and (samples[-1][0] - samples[0][0]) >= 0.08:
+                velocity = (samples[-1][1] - samples[0][1]) / (samples[-1][0] - samples[0][0])
+            else:
+                velocity = (_velocity(samples) or (0.0, 0.0))[0]
+        gate = max(MATCH_GATE_MM, 0.25 * abs(velocity) * dt) if belt_speed else max(3 * MATCH_GATE_MM, 0.5 * abs(velocity) * dt)
+        return x_last + velocity * dt, y_last, gate
+    vel = _velocity(samples)
+    if vel is not None:
+        return x_last + vel[0] * dt, y_last + vel[1] * dt, 3 * MATCH_GATE_MM
+    if len(samples) >= 2 and (samples[-1][0] - samples[0][0]) >= 0.08:
+        dt2 = samples[-1][0] - samples[0][0]
+        vx = (samples[-1][1] - samples[0][1]) / dt2
+        vy = (samples[-1][2] - samples[0][2]) / dt2
+        return x_last + vx * dt, y_last + vy * dt, 3 * MATCH_GATE_MM
+    return x_last, y_last, 3 * MATCH_GATE_MM
+
+
+def _pair_promotes(samples, hint: float | None) -> bool:
+    """Fast 2-sample promotion when a steady belt speed is already known: confirms the object
+    moved downstream in step with the belt so grip calculation starts on Frame 2."""
+    if hint is None or hint <= 0 or len(samples) != 2:
+        return False
+    dt = samples[1][0] - samples[0][0]
+    if dt < 0.08:
+        return False
+    vx = (samples[1][1] - samples[0][1]) / dt
+    vy = (samples[1][2] - samples[0][2]) / dt
+    return max(MOVE_MM_S, 0.45 * hint) <= vx <= 1.65 * hint and abs(vy) <= max(60.0, 0.35 * hint)
 
 
 def _match(t, points_mm) -> set[int]:
@@ -274,15 +342,32 @@ def _match(t, points_mm) -> set[int]:
     """
     global promoted_total
     points_mm = np.asarray(points_mm, dtype=np.float32).reshape(-1, 2)
+    hint = _hint_speed(t)
     owners = [(track_id, samples) for track_id, samples in history.items()]
     owners += [(None, samples) for samples in _candidates]
     pairs = []
     for k, (track_id, samples) in enumerate(owners):
         x_pred, y_pred, gate = _predicted(samples, t, track_id is not None)
+        # For a 1-sample candidate when belt speed is known, also test moving-with-belt prediction
+        # so fast-belt objects (300-500 mm/s) match Frame 1 -> Frame 2 cleanly even across a drop.
+        cand_move_pred = None
+        if track_id is None and len(samples) == 1 and hint is not None and hint > 0:
+            t_last, x_last, y_last = samples[-1]
+            dt = max(0.0, t - t_last)
+            if dt > 0.0:
+                move_gate = max(2.0 * MATCH_GATE_MM, 0.45 * hint * dt)
+                cand_move_pred = (x_last + hint * dt, y_last, move_gate)
         for j, (x_mm, y_mm) in enumerate(points_mm):
+            best_d = None
             distance = float(np.hypot(x_mm - x_pred, y_mm - y_pred))
             if distance < gate:
-                pairs.append((distance, k, j))
+                best_d = distance
+            if cand_move_pred is not None:
+                md = float(np.hypot(x_mm - cand_move_pred[0], y_mm - cand_move_pred[1]))
+                if md < cand_move_pred[2] and (best_d is None or md < best_d):
+                    best_d = md
+            if best_d is not None:
+                pairs.append((best_d, k, j))
     taken_owner, taken_point = {}, {}
     for _, k, j in sorted(pairs):
         if k not in taken_owner and j not in taken_point:
@@ -307,7 +392,7 @@ def _match(t, points_mm) -> set[int]:
         if not samples or t - samples[-1][0] > CANDIDATE_FORGET_S:
             continue
         velocity = _velocity(samples)
-        if seen and velocity is not None and np.hypot(*velocity) >= MOVE_MM_S:
+        if seen and ((velocity is not None and velocity[0] >= MOVE_MM_S) or _pair_promotes(samples, hint)):
             history[next(_next_id)] = deque(samples, maxlen=MAX_SAMPLES)
             promoted_total += 1
             tracked_points.add(taken_owner[k])
@@ -323,13 +408,16 @@ def update(t, centres_px) -> set[int]:
 
     Returns the indices of the detections that belong to a track (a moving object).
     """
-    global belt_speed
+    global belt_speed, _last_speed
     centres_px = np.asarray(centres_px, dtype=np.float32).reshape(-1, 2)
     with lock:
         tracked = _match(t, to_belt_mm(centres_px))
         slope = shared_slope(history.values())
-        if slope is not None:
+        if slope is not None and slope >= MOVE_MM_S:
             belt_speed = slope
+            _last_speed = (slope, t)
+        elif belt_speed is None and history and _last_speed is not None and _last_speed[0] >= MOVE_MM_S and 0.0 <= (t - _last_speed[1]) <= LAST_SPEED_TTL_S:
+            belt_speed = _last_speed[0]
         for track_id in [key for key in history if _expired(key, t)]:
             del history[track_id]
         if not history:
@@ -441,11 +529,14 @@ def _inside(point, shape) -> bool:
     return -30 <= x_px < width + 30 and -30 <= y_px < height + 30
 
 
-def annotate(image: np.ndarray, t: float, preds: list, grid: bool = False) -> dict:
+def annotate(image: np.ndarray, t: float, preds: list, grid: bool = False,
+             height_map: np.ndarray | None = None) -> dict:
     """Update the tracker from this frame and draw every track's predicted position.
 
     A detection with an outline ("polygon", in pixels) is located by the outline's
     centre and gets a pickup rotation; otherwise the box centre is used.
+    When `height_map` (view-size float32 mm above belt, nan = invalid) is given,
+    grip.choose avoids landing open fingers on neighbouring stones.
     """
     ordered = sorted(preds, key=lambda pred: pred.get("confidence", 0), reverse=True)
     poses = [object_pose(pred["polygon"]) if pred.get("polygon") is not None else None for pred in ordered]
@@ -456,7 +547,7 @@ def annotate(image: np.ndarray, t: float, preds: list, grid: bool = False) -> di
     tracked = update(t, centres)
     info = snapshot(t)
     _remember_angles(info, poses, centres)
-    _queue_grips(info, ordered, poses, centres, t)
+    _queue_grips(info, ordered, poses, centres, t, height_map=height_map)
     _apply_grips(info)
     if grid:
         _draw_grid(image)
@@ -517,6 +608,7 @@ def object_pose(polygon_px) -> dict | None:
         "angle_deg": degrees - 180 if degrees > 90 else degrees + 180 if degrees <= -90 else degrees,
         "length_mm": float(along.max() - along.min()),
         "width_mm": float(across.max() - across.min()),
+        "area_mm2": float(abs(area)),
         "elongation": float(np.sqrt(major / max(minor, 1e-9))),
     }
 
@@ -615,7 +707,7 @@ def _nearest_detection(track: dict, centres: np.ndarray) -> int | None:
 def _remember_angles(info: dict, poses: list, centres: np.ndarray) -> None:
     """Keep each track's recent angles, and put the averaged pickup rotation on its plan."""
     with lock:
-        for store in (_angles, _sizes):
+        for store in (_angles, _sizes, _areas):
             for track_id in [key for key in store if key not in history]:
                 del store[track_id]
     for track in info["tracks"]:
@@ -625,22 +717,41 @@ def _remember_angles(info: dict, poses: list, centres: np.ndarray) -> None:
             _angles.setdefault(track["id"], deque(maxlen=15)).append(pose["angle_deg"])
         if index is not None and pose:
             track["size_mm"] = (pose["length_mm"], pose["width_mm"])
+            if "area_mm2" in pose:
+                track["area_mm2"] = pose["area_mm2"]
         plan = info["plan"].get(track["id"])
         if plan is not None:
             angles = _angles.get(track["id"])
             plan["angle_deg"] = mean_angle(angles) if angles else None
-            plan["size_mm"] = track.get("size_mm") or _sizes.get(track["id"])
+            size = track.get("size_mm") or _sizes.get(track["id"])
+            plan["size_mm"] = size
+            area_mm2 = track.get("area_mm2") or _areas.get(track["id"])
+            if area_mm2 is None and size is not None:
+                area_mm2 = float(size[0] * size[1])
+            if area_mm2 is not None:
+                plan["area_mm2"] = float(area_mm2)
+            if size is not None:
+                plan["length_mm"] = float(size[0])
+                plan["obj_length_mm"] = float(max(size[0], size[1]))
+                plan["obj_width_mm"] = float(min(size[0], size[1]))
         if track.get("size_mm"):
             _sizes[track["id"]] = track["size_mm"]
+        if track.get("area_mm2") is not None:
+            _areas[track["id"]] = track["area_mm2"]
 
 
 
 def _grip_worker() -> None:
     """Runs grip.choose on queued outlines and stores each track's grip (relative to the outline's centre)."""
     while True:
-        track_id, polygon_mm, centre, obstacles = _grip_jobs.get()
+        job = _grip_jobs.get()
+        track_id, polygon_mm, centre, obstacles = job[:4]
+        height_map, H_snap = job[4:6] if len(job) >= 6 else (None, None)
         try:
-            found = grip.choose(polygon_mm, obstacles=obstacles)["grip"]
+            found = grip.choose(
+                polygon_mm, obstacles=obstacles,
+                height_map=height_map, H_view_to_mm=H_snap,
+            )["grip"]
         except Exception as exc:   # a bad outline must not stop the thread
             print(f"grip for track {track_id} failed: {exc}", flush=True)
             found = None
@@ -651,11 +762,16 @@ def _grip_worker() -> None:
             state["busy"] = False
             state["tries"] += 1
             if found is not None:
-                state["grip"] = {"dx_mm": found["x_mm"] - centre[0], "dy_mm": found["y_mm"] - centre[1],
-                                 "angle_deg": found["angle_deg"], "width_mm": found["width_mm"], "thin": found["thin"]}
+                entry = {"dx_mm": found["x_mm"] - centre[0], "dy_mm": found["y_mm"] - centre[1],
+                         "angle_deg": found["angle_deg"], "width_mm": found["width_mm"], "thin": found["thin"]}
+                for k in ("depth_used", "depth_kind", "land_max_mm", "max_stone_mm", "heavy_side"):
+                    if k in found:
+                        entry[k] = found[k]
+                state["grip"] = entry
 
 
-threading.Thread(target=_grip_worker, daemon=True, name="grip").start()
+for _wi in range(2):
+    threading.Thread(target=_grip_worker, daemon=True, name=f"grip-{_wi}").start()
 
 
 def _outline_mm(pred: dict) -> np.ndarray:
@@ -668,14 +784,17 @@ def _outline_mm(pred: dict) -> np.ndarray:
     return to_belt_mm(pts)
 
 
-def _queue_grips(info: dict, preds: list, poses: list, centres: np.ndarray, t: float) -> None:
+def _queue_grips(info: dict, preds: list, poses: list, centres: np.ndarray, t: float,
+                 height_map: np.ndarray | None = None) -> None:
     """Queue the outline of every seen track for grip.choose, with every other detection of the frame
-    (outline or box, tracked or not) as obstacles: first time, then every GRIP_REFRESH_S. Also keeps
-    each track's detection confidences."""
+    (outline or box, tracked or not) as obstacles and optional height_map for stone avoidance."""
+    h_snap = height_map.copy() if height_map is not None else None
     with lock:
+        H_snap = H.copy()
         for store in (_grips, _confs):
             for track_id in [key for key in store if key not in history]:
                 del store[track_id]
+        urgent, refresh = [], []
         for track in info["tracks"]:
             index = _nearest_detection(track, centres)
             if index is not None:
@@ -683,11 +802,26 @@ def _queue_grips(info: dict, preds: list, poses: list, centres: np.ndarray, t: f
             if index is None or poses[index] is None or preds[index].get("polygon") is None:
                 continue
             state = _grips.setdefault(track["id"], {"grip": None, "tries": 0, "busy": False, "t": -1e9})
-            if state["busy"] or t - state["t"] < GRIP_REFRESH_S:
+            if is_too_small(track.get("size_mm") or _sizes.get(track["id"])):
+                state["too_small"] = True
                 continue
+            if state.get("too_small"):
+                state["too_small"] = False
+            if state["busy"]:
+                continue
+            if state["grip"] is None:
+                # Pending track without a grip yet: queue immediately (no 1-2 s cooldown between retries!)
+                if state["tries"] < GRIP_GIVE_UP:
+                    urgent.append((track, index, state))
+            elif t - state["t"] >= GRIP_REFRESH_S:
+                refresh.append((track, index, state))
+        # Never let refreshes stall pending tracks waiting for their first grip
+        to_run = urgent if urgent else (refresh if _grip_jobs.empty() else [])
+        for track, index, state in to_run:
             obstacles = [_outline_mm(pred) for j, pred in enumerate(preds) if j != index]
             state["busy"], state["t"] = True, t
-            _grip_jobs.put((track["id"], _outline_mm(preds[index]), (poses[index]["x_mm"], poses[index]["y_mm"]), obstacles))
+            _grip_jobs.put((track["id"], _outline_mm(preds[index]), (poses[index]["x_mm"], poses[index]["y_mm"]),
+                            obstacles, h_snap, H_snap))
 
 
 def _apply_grips(info: dict) -> None:
@@ -705,35 +839,66 @@ def _apply_grips(info: dict) -> None:
                 plan["detections"] = len(_confs[track["id"]])
             if state and state["grip"]:
                 track["grip"] = state["grip"]
-            if plan is None or state is None:
+            if plan is None:
+                continue
+            if is_too_small(plan.get("size_mm")) or (state and state.get("too_small")):
+                plan["grip_status"] = "too_small"
+                continue
+            if state is None:
                 continue
             g = state["grip"]
             if g is None:
                 plan["grip_status"] = "none" if state["tries"] >= GRIP_GIVE_UP and not state["busy"] else "pending"
                 continue
+            plan["center_t_pick"] = plan["t_pick"]
+            plan["center_y_mm"] = plan["y_mm"]
             plan["t_pick"] -= g["dx_mm"] / speed   # the grip point is dx further along: it gets there sooner
             plan["y_mm"] += g["dy_mm"]
             plan["angle_deg"] = g["angle_deg"]
             plan.update(grip_status="ok", width_mm=g["width_mm"], thin=g["thin"])
+            for k in ("depth_kind", "land_max_mm", "max_stone_mm", "heavy_side"):
+                if k in g:
+                    plan[k] = g[k]
 
 
 def _draw_grip(image: np.ndarray, track: dict) -> None:
-    """The open fingertips (magenta: thin grip, orange: wide) and the grip centre on a track's object."""
+    """The open fingertips (magenta: thin grip, orange: wide), closing axis, grip centre, and angle label."""
+    at = track["points"][0] if track["points"] else track
     g = track.get("grip")
     if not g:
+        if track.get("grip_status") == "none":
+            c = to_pixels(np.float32([[at["x_mm"], at["y_mm"]]]))[0]
+            _label(image, "no grip", (int(round(c[0])) + 6, int(round(c[1])) - 6), (80, 90, 255), 0.42)
         return
-    at = track["points"][0] if track["points"] else track
     centre = np.array([at["x_mm"] + g["dx_mm"], at["y_mm"] + g["dy_mm"]])
     a = math.radians(g["angle_deg"])
     along, close = np.array([math.cos(a), math.sin(a)]), np.array([-math.sin(a), math.cos(a)])
     hw, ht = gripper_spec.TOOL_WIDTH_MM / 2, gripper_spec.FINGER_THICK_MM / 2
     color = (255, 0, 255) if g["thin"] else (0, 165, 255)
+    jaw_span = gripper_spec.OPEN_GAP_MM / 2
+    _mm_line(image, centre - jaw_span * close, centre + jaw_span * close, (0, 255, 255), 1)
     for s in (-1, 1):
-        mid = centre + s * (gripper_spec.OPEN_GAP_MM / 2 + ht) * close
+        mid = centre + s * (jaw_span + ht) * close
         corners = [mid + sa * hw * along + sb * ht * close for sa, sb in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
         cv2.fillPoly(image, [np.int32(np.round(to_pixels(np.float32(corners))))], color)
     c = to_pixels(np.float32([centre]))[0]
-    cv2.circle(image, (int(round(c[0])), int(round(c[1]))), 4, (0, 255, 255), -1)
+    cx, cy = int(round(c[0])), int(round(c[1]))
+    cv2.circle(image, (cx, cy), 4, (0, 255, 255), -1)
+    _label(image, f"{g['angle_deg']:+.0f}deg", (cx + 7, cy - 7), (0, 255, 255), 0.44)
+
+
+def draw_grips_on(image: np.ndarray, info: dict) -> None:
+    """Draw planned pickup jaws + angle on the clean camera view (seen tracks + still previews)."""
+    for track in info.get("tracks", ()):
+        if track.get("seen"):
+            _draw_grip(image, track)
+    for prev in info.get("previews", ()):
+        pose = prev.get("pose")
+        if pose and pose.get("elongation", 0.0) >= MIN_ELONGATION:
+            _draw_gripper(image, prev["x_mm"], prev["y_mm"], pose["angle_deg"],
+                          (pose["length_mm"], pose["width_mm"]), (255, 220, 80))
+            c = to_pixels(np.float32([[prev["x_mm"], prev["y_mm"]]]))[0]
+            _label(image, f"{pose['angle_deg']:+.0f}deg", (int(round(c[0])) + 7, int(round(c[1])) - 7), (255, 220, 80), 0.42)
 
 
 def _names_for_tracks(tracks: list, preds: list, centres: np.ndarray) -> dict:

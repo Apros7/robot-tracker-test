@@ -37,8 +37,10 @@ from pathlib import Path
 
 import belt_tracker
 import calibration
+import depth_grip
 import frame_record
 import robot_calibration
+import sort_record
 import cv2
 import numpy as np
 
@@ -89,6 +91,8 @@ _jpeg: bytes | None = None
 _jpeg_clean: bytes | None = None   # /stream?view=clean (clean_view), None while a placeholder shows
 _full_viewers: int = 0
 _clean_viewers: int = 0
+_last_full_req: float = 0.0
+_last_clean_req: float = 0.0
 _stream_width: int = 0             # optional downscale width for /stream?view=clean (0 = keep VIEW_WIDTH 640)
 STREAM_JPEG_QUALITY = 70           # lighter MJPEG encode/decode for touchscreen & browser streams
 _robot_pose: dict | None = None    # coordinate check overlay from robot_panel.py (POST /robot_pose)
@@ -136,7 +140,8 @@ _raw_frame: np.ndarray | None = None  # latest camera frame, before undistortion
 _clean_frame: np.ndarray | None = None  # latest frame detection ran on, undistorted
 _views: list[np.ndarray] = []  # checkerboard corners for the lens, one entry per view
 _flash: tuple[np.ndarray, float] | None = None  # corners to show briefly, and until when
-_frames = frame_record.FrameRecorder()  # training pictures: every camera frame is offered to it
+_frames = frame_record.FrameRecorder()
+_sort_rec = sort_record.SortRecorder()  # training pictures: every camera frame is offered to it
 
 
 def load_env() -> None:
@@ -438,9 +443,10 @@ def publish(image: np.ndarray, clean: np.ndarray | None = None, **status) -> Non
     """New page image (and the clean view for /stream?view=clean; None = the same image, e.g. a placeholder).
     Skips JPEG encoding for streams with no active viewer once a first frame is cached."""
     global _jpeg, _jpeg_clean, _frame_seq
+    now_req = time.monotonic()
     with _frame_cond:
-        need_full = _full_viewers > 0 or _jpeg is None or clean is None
-        need_clean = clean is not None and (_clean_viewers > 0 or _jpeg_clean is None)
+        need_full = _full_viewers > 0 or (now_req - _last_full_req) < 5.0 or _jpeg is None or clean is None
+        need_clean = clean is not None and (_clean_viewers > 0 or (now_req - _last_clean_req) < 5.0 or _jpeg_clean is None)
         sw = _stream_width
     payload = encode(image, STREAM_JPEG_QUALITY if clean is not None else 80) if need_full else None
     clean_payload = encode(_downscale_stream(clean, sw), STREAM_JPEG_QUALITY) if need_clean else None
@@ -500,16 +506,45 @@ def lock_focus(cap: cv2.VideoCapture, focus: int) -> None:
 
 
 class OrbbecCapture:
-    """The Orbbec's colour stream behind the few cv2.VideoCapture calls live.py uses (grab/retrieve/read/set/isOpened)."""
+    """The Orbbec's colour (and optional aligned depth) stream behind cv2.VideoCapture's interface."""
 
-    def __init__(self):
+    def __init__(self, with_depth: bool = True):
         import pyorbbecsdk as ob
         self.pipe = ob.Pipeline()
-        cfg = ob.Config()
-        w, h, fps = ORBBEC_SIZE
-        cfg.enable_stream(self.pipe.get_stream_profile_list(ob.OBSensorType.COLOR_SENSOR).get_video_stream_profile(w, h, ob.OBFormat.RGB, fps))
-        self.pipe.start(cfg)
+        self.align = None
         self.frame = None
+        self.depth_frame = None
+        self.last_depth_mm: np.ndarray | None = None
+        w, h, fps = ORBBEC_SIZE
+        depth_ok = False
+        if with_depth and depth_grip.latest_reference() is not None:
+            for (dfps, dw, dh) in ((30, 640, 400), (30, w, h), (15, 640, 400), (15, w, h)):
+                try:
+                    cfg = ob.Config()
+                    cp = self.pipe.get_stream_profile_list(ob.OBSensorType.COLOR_SENSOR).get_video_stream_profile(w, h, ob.OBFormat.RGB, dfps)
+                    dp = self.pipe.get_stream_profile_list(ob.OBSensorType.DEPTH_SENSOR).get_video_stream_profile(dw, dh, ob.OBFormat.Y16, dfps)
+                    cfg.enable_stream(cp)
+                    cfg.enable_stream(dp)
+                    cfg.set_frame_aggregate_output_mode(ob.OBFrameAggregateOutputMode.FULL_FRAME_REQUIRE)
+                    self.pipe.enable_frame_sync()
+                    self.pipe.start(cfg)
+                    self.align = ob.AlignFilter(align_to_stream=ob.OBStreamType.COLOR_STREAM)
+                    depth_ok = True
+                    print(f"orbbec: colour ({w}x{h}) + aligned depth ({dw}x{dh}) @ {dfps} fps", flush=True)
+                    break
+                except Exception as exc:
+                    print(f"orbbec: depth profile {dw}x{dh}@{dfps} failed ({exc})", flush=True)
+                    try:
+                        self.pipe.stop()
+                    except Exception:
+                        pass
+                    self.pipe = ob.Pipeline()
+            if not depth_ok:
+                print("orbbec: all depth profiles failed, falling back to colour only", flush=True)
+        if not depth_ok:
+            cfg = ob.Config()
+            cfg.enable_stream(self.pipe.get_stream_profile_list(ob.OBSensorType.COLOR_SENSOR).get_video_stream_profile(w, h, ob.OBFormat.RGB, fps))
+            self.pipe.start(cfg)
 
     def isOpened(self) -> bool:
         return True
@@ -517,15 +552,35 @@ class OrbbecCapture:
     def grab(self) -> bool:
         for _ in range(5):   # wait_for_frames returns None on a 1 s timeout
             fs = self.pipe.wait_for_frames(1000)
-            c = fs.get_color_frame() if fs else None
-            if c:
-                self.frame = c
+            if not fs:
+                continue
+            if fs.get_color_frame():
+                self._raw_fs = fs
                 return True
         return False
 
     def retrieve(self):
-        c = self.frame
+        fs = getattr(self, "_raw_fs", None)
+        if fs is None:
+            return False, None
+        # Run CPU AlignFilter ONLY on frames actually consumed by inference (not 15x/sec in grabber!)
+        if self.align is not None:
+            aligned = self.align.process(fs)
+            if not aligned:
+                return False, None
+            fs = aligned.as_frame_set()
+        c = fs.get_color_frame()
+        if not c:
+            return False, None
         rgb = np.asanyarray(c.get_data()).reshape(c.get_height(), c.get_width(), 3)
+        d = fs.get_depth_frame() if self.align is not None else None
+        if d is not None:
+            self.last_depth_mm = (
+                np.frombuffer(d.get_data(), np.uint16).reshape(d.get_height(), d.get_width()).astype(np.float32)
+                * d.get_depth_scale()
+            )
+        else:
+            self.last_depth_mm = None
         return True, cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
     def read(self):
@@ -583,29 +638,44 @@ class LatestFrame:
 
     def __init__(self, cap: cv2.VideoCapture):
         self.cap = cap
+        self.cap_lock = threading.Lock()
         self.cond = threading.Condition()
-        self.ok, self.frame, self.stamp, self.seq = True, None, 0.0, 0
+        self.ok, self.frame, self.depth, self.stamp, self.seq = True, None, None, 0.0, 0
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self) -> None:
+        is_orbbec = isinstance(self.cap, OrbbecCapture)
         while True:
-            # Stamp when the driver hands over the frame, before the JPEG is decoded: decoding
-            # takes 22 ms at 2048x1536 (3 ms at 640x480) and would make every position late.
-            ok = self.cap.grab()
+            # Drain camera at native FPS without blocking read() during wait_for_frames()!
+            if is_orbbec:
+                ok = self.cap.grab()
+            else:
+                with self.cap_lock:
+                    ok = self.cap.grab()
             stamp = time.time()
-            ok, frame = self.cap.retrieve() if ok else (False, None)
             with self.cond:
-                self.ok, self.frame, self.stamp = ok, frame, stamp
+                self.ok, self.stamp = ok, stamp
                 self.seq += 1
                 self.cond.notify_all()
             if not ok:
                 return
 
     def read(self, last_seq: int) -> tuple[bool, np.ndarray | None, float, int]:
-        """The newest frame after `last_seq`, waiting for one if needed."""
+        """The newest frame after `last_seq`, decoding/aligning ONLY the frame we actually consume."""
         with self.cond:
             fresh = self.cond.wait_for(lambda: self.seq != last_seq, timeout=2.0)
-            return self.ok and fresh, self.frame, self.stamp, self.seq
+            if not (self.ok and fresh):
+                return False, None, self.stamp, self.seq
+            stamp, seq = self.stamp, self.seq
+        if isinstance(self.cap, OrbbecCapture):
+            ok, frame = self.cap.retrieve()
+            depth = getattr(self.cap, "last_depth_mm", None) if ok else None
+        else:
+            with self.cap_lock:
+                ok, frame = self.cap.retrieve()
+                depth = getattr(self.cap, "last_depth_mm", None) if ok else None
+        self.frame, self.depth = frame, depth
+        return ok, frame, stamp, seq
 
 
 def mask_outline(mask: np.ndarray) -> np.ndarray | None:
@@ -824,6 +894,51 @@ def load_model(model: dict, sam: bool | None = None):
 
     names, rotate, seg = model["classes"], model["rotate"], model["seg"]
     preprocess = model.get("preprocess") or {"mode": "stretch"}
+    use_sam = model["sam"] if sam is None else (sam and not seg)
+    res_eff = int(model.get("resolution") or 312)
+    trt_engine = Path(model["path"]) / "model_fp16.engine"
+    if seg and not use_sam and preprocess.get("mode", "stretch") == "stretch" and trt_engine.exists() and torch_device() == "cuda":
+        try:
+            import trt_rfdetr
+            trt_runner = trt_rfdetr.TrtRFDETRSeg(trt_engine, num_classes=len(names), resolution=res_eff)
+            print(f"model {model['name']}: TensorRT FP16 engine loaded ({trt_engine.name})", flush=True)
+
+            def predict_trt(frame: np.ndarray, confidence: float) -> list[dict]:
+                height, width = frame.shape[:2]
+                turned = cv2.rotate(frame, TURNS[rotate]) if rotate else frame
+                th, tw = turned.shape[:2]
+                det_scale = 1.0
+                if max(th, tw) > res_eff:
+                    det_scale = res_eff / float(max(th, tw))
+                    turned = cv2.resize(turned, (max(1, int(round(tw * det_scale))), max(1, int(round(th * det_scale)))),
+                                        interpolation=cv2.INTER_AREA)
+                rgb = cv2.cvtColor(turned, cv2.COLOR_BGR2RGB)
+                raw = trt_runner.predict_raw(rgb, confidence)
+                inv = 1.0 / det_scale
+                preds = []
+                for item in raw:
+                    x1, y1, x2, y2 = item["xyxy"]
+                    conf, c, mask = item["score"], item["class_id"], item["mask"]
+                    poly = None if mask is None else mask_outline(mask)
+                    if poly is not None:
+                        if det_scale != 1.0:
+                            poly = poly * inv
+                        poly = unrotate_points(poly, rotate, width, height)
+                        (bx1, by1), (bx2, by2) = poly.min(0), poly.max(0)
+                    else:
+                        if det_scale != 1.0:
+                            x1, y1, x2, y2 = x1 * inv, y1 * inv, x2 * inv, y2 * inv
+                        corners = unrotate_points(np.array([[x1, y1], [x2, y2]], np.float32), rotate, width, height)
+                        (bx1, by1), (bx2, by2) = corners.min(0), corners.max(0)
+                    preds.append({"x": float(bx1 + bx2) / 2, "y": float(by1 + by2) / 2,
+                                  "width": float(bx2 - bx1), "height": float(by2 - by1),
+                                  "confidence": float(conf), "class": names[int(c)] if 0 <= int(c) < len(names) else names[0],
+                                  "polygon": poly})
+                return preds
+
+            return predict_trt, model["name"] + " [TRT-FP16]"
+        except Exception as exc:
+            print(f"model {model['name']}: TensorRT load failed ({exc}), falling back to PyTorch", flush=True)
     kwargs = {"pretrain_weights": str(Path(model["path"]) / "weights.pth"), "num_classes": len(names)}
     if model["resolution"]:
         kwargs["resolution"] = model["resolution"]
@@ -848,7 +963,7 @@ def load_model(model: dict, sam: bool | None = None):
     outline = load_sam() if use_sam else None
 
     res_eff = int(model.get("resolution") or 312)
-    det_max_side = int(res_eff * (2.5 if preprocess.get("mode") == "tile2x1" else 1.5))
+    det_max_side = int(res_eff * (2.0 if preprocess.get("mode") == "tile2x1" else 1.0))
     det_max_side = max(640, det_max_side)
 
     def predict(frame: np.ndarray, confidence: float) -> list[dict]:
@@ -1323,6 +1438,7 @@ def run_video(source: str, model_id: str, predict, title: str, note: str, camera
     fps = 0.0
     print(f"model {model_id} ready, source {source}", flush=True)
     frame_size = None
+    depth_hmap = None
     lens, undistorter, full_undistorter = None, None, None
     grabber = None if loop else LatestFrame(cap)
     seq = 0
@@ -1330,9 +1446,11 @@ def run_video(source: str, model_id: str, predict, title: str, note: str, camera
         loop_t0 = time.perf_counter()
         if grabber is None:
             ok, full = cap.read()
+            depth_mm = getattr(cap, "last_depth_mm", None) if ok else None
             stamp = time.time()
         else:
             ok, full, stamp, seq = grabber.read(seq)
+            depth_mm = grabber.depth if ok else None
         if not ok:
             if not loop:
                 publish(placeholder("Camera stopped producing frames."), ready=False, message="Camera ended", source=source, model_id=model_id)
@@ -1363,6 +1481,9 @@ def run_video(source: str, model_id: str, predict, title: str, note: str, camera
         if frame_size != (frame.shape[1], frame.shape[0]):
             frame_size = (frame.shape[1], frame.shape[0])
             belt_tracker.configure_camera(*frame_size)
+            depth_hmap = depth_grip.DepthHeightMap.from_reference(view_size=frame_size)
+            if depth_hmap is not None:
+                print(f"depth height map active (ref {depth_hmap.source}, view {frame_size})", flush=True)
         with _lock:
             confidence = float(_status["confidence"])
             grid = bool(_status["grid"])
@@ -1396,12 +1517,54 @@ def run_video(source: str, model_id: str, predict, title: str, note: str, camera
         draw_robot_overlay(camera)
         image = extend_for_prediction(camera)
         clean = clean_view(frame, preds, crop)
-        draw_robot_overlay(clean)
         whole = drop_edge_cut(preds, (x1, y1, x2, y2), belt_tracker.travel_direction())
-        info = belt_tracker.annotate(image, captured, whole, grid)
+        height_map = depth_hmap.height_mm(depth_mm) if (depth_hmap is not None and depth_mm is not None) else None
+        info = belt_tracker.annotate(image, captured, whole, grid, height_map=height_map)
+        belt_tracker.draw_grips_on(clean, info)
+        draw_robot_overlay(clean)
         if recorder is not None:
             recorder.add(source_frame, (hx1, hy1, hx2, hy2), k, whole, info, captured)
         speed = info["speed"]
+        picks_payload = sorted(
+            (
+                {
+                    "id": track_id,
+                    "t_pick": round(plan["t_pick"], 3),
+                    **({"center_t_pick": round(plan["center_t_pick"], 3)} if "center_t_pick" in plan else {}),
+                    "y_mm": round(plan["y_mm"], 1),
+                    "angle_deg": None if plan.get("angle_deg") is None else round(plan["angle_deg"], 1),
+                    **{k: (round(v, 1) if isinstance(v, float) else v)
+                       for k, v in plan.items() if k in ("grip_status", "width_mm", "thin", "detections", "area_mm2", "length_mm", "obj_length_mm", "obj_width_mm", "depth_kind", "land_max_mm", "max_stone_mm", "heavy_side", "center_y_mm")},
+                    **({"conf": round(plan["conf"], 2)} if "conf" in plan else {}),
+                }
+                for track_id, plan in info["plan"].items()
+            ),
+            key=lambda pick: pick["t_pick"],
+        )
+        if _sort_rec.recording:
+            _sort_rec.add_frame(
+                source_frame,
+                clean,
+                {
+                    "t": round(captured, 3),
+                    "model_id": model_id,
+                    "confidence": round(confidence, 3),
+                    "infer_ms": round(infer_ms, 1),
+                    "belt_speed_mm_s": None if speed is None else round(speed, 1),
+                    "pick_line_mm": round(belt_tracker.PICK_LINE_MM, 1),
+                    "detections": preds,
+                    "tracks": [
+                        {
+                            "id": tr["id"], "seen": tr["seen"], "trusted": tr["trusted"],
+                            "x_mm": round(tr["x_mm"], 1), "y_mm": round(tr["y_mm"], 1),
+                            "area_mm2": round(tr["area_mm2"], 1) if tr.get("area_mm2") is not None else None,
+                            "grip": tr.get("grip"),
+                        }
+                        for tr in info["tracks"]
+                    ],
+                    "picks": picks_payload,
+                },
+            )
         publish(
             image,
             clean=clean,
@@ -1422,21 +1585,7 @@ def run_video(source: str, model_id: str, predict, title: str, note: str, camera
             canvas=[image.shape[1], image.shape[0]],
             speed_source=info["source"],
             pick_line_mm=round(belt_tracker.PICK_LINE_MM, 1),
-            picks=sorted(
-                (
-                    {
-                        "id": track_id,
-                        "t_pick": round(plan["t_pick"], 3),
-                        "y_mm": round(plan["y_mm"], 1),
-                        "angle_deg": None if plan.get("angle_deg") is None else round(plan["angle_deg"], 1),
-                        **{k: (round(v, 1) if isinstance(v, float) else v)
-                           for k, v in plan.items() if k in ("grip_status", "width_mm", "thin", "detections")},
-                        **({"conf": round(plan["conf"], 2)} if "conf" in plan else {}),
-                    }
-                    for track_id, plan in info["plan"].items()
-                ),
-                key=lambda pick: pick["t_pick"],
-            ),
+            picks=picks_payload,
             previews=[
                 {
                     "y_mm": round(p["y_mm"], 1),
@@ -1940,9 +2089,11 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if path in ("/point", "/record", "/robot_pose"):
+        if path in ("/point", "/record", "/robot_pose", "/sort_record"):
             if path == "/record":
                 body = json.dumps(record_payload()).encode()
+            elif path == "/sort_record":
+                body = json.dumps(_sort_rec.status()).encode()
             elif path == "/robot_pose":
                 with _lock:
                     pose = dict(_robot_pose) if _robot_pose is not None else None
@@ -1973,6 +2124,26 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+        if path == "/frame":
+            global _last_full_req, _last_clean_req
+            clean_view_wanted = "view=clean" in self.path
+            now_req = time.monotonic()
+            with _frame_cond:
+                if clean_view_wanted:
+                    _last_clean_req = now_req
+                else:
+                    _last_full_req = now_req
+                frame = (_jpeg_clean or _jpeg) if clean_view_wanted else _jpeg
+            if frame is None:
+                self.send_error(503)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(frame)))
+            self.end_headers()
+            self.wfile.write(frame)
             return
         if path == "/stream":
             global _full_viewers, _clean_viewers
@@ -2015,6 +2186,39 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = self.path.split("?", 1)[0]
+        if path in ("/sort_record/start", "/sort_record/stop", "/sort_record/event"):
+            length = int(self.headers.get("Content-Length", "0"))
+            try:
+                data = json.loads(self.rfile.read(length) or b"{}") if length else {}
+                if path == "/sort_record/start":
+                    with _lock:
+                        meta = {
+                            "model_id": _status.get("model_id"),
+                            "confidence": _status.get("confidence"),
+                            "crop": _status.get("crop"),
+                            "calibration": _status.get("calibration"),
+                            "pick_line_mm": _status.get("pick_line_mm"),
+                            **(data or {}),
+                        }
+                    meta["camera_cal_id"] = camera_cal_id()
+                    cal = _load_robot_cal()
+                    if cal is not None:
+                        meta["robot_cal"] = cal.to_dict()
+                    result = _sort_rec.start(meta)
+                elif path == "/sort_record/event":
+                    result = {"ok": _sort_rec.add_event(data)}
+                else:
+                    result = _sort_rec.stop()
+            except (ValueError, TypeError, OSError) as exc:
+                result = {"ok": False, "error": str(exc)}
+            body = json.dumps(result).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path in ("/record/start", "/record/stop"):
             length = int(self.headers.get("Content-Length", "0"))
             try:

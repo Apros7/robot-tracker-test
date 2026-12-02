@@ -22,7 +22,7 @@ while true; do
             # One started by hand already runs: leave it alone.
             if ! pgrep -u "$USER" -f '^python3 kiosk.py' >/dev/null; then
                 [ -f kiosk.log ] && mv kiosk.log kiosk.prev.log
-                python3 kiosk.py >kiosk.log 2>&1 </dev/null &
+                nice -n 10 python3 kiosk.py >kiosk.log 2>&1 </dev/null &
                 kiosk=$!
                 echo "$(date '+%F %T') started kiosk.py ($kiosk)"
             fi

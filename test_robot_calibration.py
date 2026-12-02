@@ -1,5 +1,6 @@
 import math
 import sys
+from unittest import mock
 import tempfile
 import types
 import unittest
@@ -57,6 +58,21 @@ class CalibrateTest(unittest.TestCase):
             loaded = rc.RobotCal.load(p)
             self.assertEqual(loaded.downstream_x, 1.0)
             np.testing.assert_allclose(loaded.to_robot(712.0, 33.0), cal.to_robot(712.0, 33.0))
+
+    def test_belt_width_is_per_rig_and_saved(self):
+        outer, inner, middle = touches(y0=290.0, y1=-288.0)
+        cal = rc.calibrate(150.0, 500.0, outer, inner, middle, None, belt_width_mm=578.0)
+        np.testing.assert_allclose(cal.to_robot(650.0, 578.0), [0.0, -288.0])
+        np.testing.assert_allclose(cal.to_robot(650.0, 289.0), [0.0, 1.0])
+        self.assertAlmostEqual(cal.report["across_scale"], 1.0)
+        self.assertAlmostEqual(cal.z_at(*cal.to_robot(650.0, 600.0)), -834.0, places=6)   # clamped at 578
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "cal.json"
+            cal.save(p)
+            self.assertEqual(rc.RobotCal.load(p).belt_width_mm, 578.0)
+            d = cal.to_dict()
+            del d["belt_width_mm"]   # files from before the per-rig width: the first belt's 221
+            self.assertEqual(rc.RobotCal.from_dict(d).belt_width_mm, rc.BELT_WIDTH_MM)
 
     def test_height_goes_through_all_three_touches(self):
         for y, z in ((0.0, -835.0), (W / 2, -836.0), (W, -834.0)):
@@ -124,6 +140,20 @@ class WorkspaceTest(unittest.TestCase):
         self.assertTrue(ctl.reachable(200.0, 110.0, -835.0))
         self.assertFalse(ctl.reachable(270.0, 110.0, ctl.SAFE_Z))   # the move the firmware refused
         self.assertFalse(ctl.reachable(0.0, 0.0, -700.0))            # above home, even at the centre
+
+    def test_find_devices_lets_the_attachment_go_when_no_robot(self):
+        # a failed connect used to keep the valve's GPIO line, so every later Home said "held"
+        ctl = self.ctl
+        events = []
+
+        class Att(ctl.Attachment):
+            def open(self): events.append("open")
+            def close(self): events.append("close")
+
+        with mock.patch.object(ctl, "_find_devices", side_effect=lambda a, c: (a.open(), ctl.sys.exit("Robot not found"))):
+            with self.assertRaises(SystemExit):
+                ctl.find_devices(Att(), ctl.Conveyor())
+        self.assertEqual(events, ["open", "close"])
 
     def test_travel_height_stays_low_enough_for_both_ends(self):
         ctl = self.ctl
@@ -355,15 +385,30 @@ class OpenEarlyTest(WorkspaceTest):
         t0 = time.time()
 
         def robot_cmd(cmd):
-            time.sleep(move_s)   # the move takes as long as estimated, Ok on arrival
-            events.append(("arrived", time.time() - t0))
+            if "Y200" in cmd or "Y-200" in cmd:
+                t_throw = time.time()
+                time.sleep(move_s)   # the throw move takes as long as estimated, Ok on arrival
+                events.append(("arrived", time.time() - t_throw))
             return True, []
         p.c.robot_cmd = robot_cmd
-        p.c.att = types.SimpleNamespace(release=lambda: events.append(("open", time.time() - t0)))
-        p.drop()
-        p.opening.join()
+        t_throw_ref = [t0]
+        orig_timer = bp.threading.Timer
+        def tracked_timer(delay, fn, *a, **kw):
+            t_throw_ref[0] = time.time()
+            return orig_timer(delay, lambda: events.append(("open", time.time() - t_throw_ref[0])))
+        old_timer = bp.threading.Timer
+        bp.threading.Timer = tracked_timer
+        try:
+            p.c.att = types.SimpleNamespace(release=lambda: None)
+            p.drop()
+            p.opening.join()
+        finally:
+            bp.threading.Timer = old_timer
         self.assertEqual([e[0] for e in events], ["open", "arrived"])
-        self.assertAlmostEqual(events[0][1], move_s - bp.DROP_EARLY_S, delta=0.03)
+        lifted = (start[0], start[1], min(bp.CROSS_Z, start[2] + bp.LIFT_CLEAR_MM))
+        drop_pt = p.walls.throw_point(lifted, cal.drop)
+        est_s = bp.THROW_FIXED_S + math.dist(lifted, drop_pt) / bp.THROW_MM_S
+        self.assertAlmostEqual(events[0][1], max(bp.THROW_MIN_DELAY_S, est_s - bp.THROW_EARLY_S), delta=0.03)
 
     def test_never_opens_before_it_is_past_the_wall(self):
         import belt_pick as bp
@@ -553,15 +598,44 @@ class NoWallsTest(WorkspaceTest):
         bp, p = self.picker(None)
         self.assertAlmostEqual(p.pick_y({"y_mm": 3.0}, 0.0), 3.0)
 
-    def test_throw_goes_straight_across_at_the_grip_x(self):
-        bp, p = self.picker((-80.0, 20.0, -864.0))   # just gripped
+    def test_throw_lifts_first_picks_opposite_side_and_stays_in_camera_band(self):
+        # flat_cal has downstream_x=-1 (camera is +X, behind Home is -X); band is [+30, +100]
+        bp, p = self.picker((60.0, 20.0, -864.0))   # +Y side -> lifts straight up first, then throws to OPPOSITE (-Y) side!
         p.drop()
         p.opening.join()
         moves = [m for m in p.c.sent if m != "release"]
-        self.assertEqual(len(moves), 1)
-        self.assertEqual([moves[0][k] for k in "XYF"], [-80.0, 200.0, bp.DROP_FEED])
-        self.assertAlmostEqual(moves[0]["Z"], -865.0 + bp.THROW_ABOVE_MM)
+        self.assertEqual(len(moves), 2)
+        # Stage 1: vertical pull-out (+50 mm straight up, same X & Y)
+        self.assertEqual([moves[0][k] for k in "XY"], [60.0, 20.0])
+        self.assertAlmostEqual(moves[0]["Z"], -864.0 + bp.LIFT_CLEAR_MM)
+        # Stage 2: opposite-side sideways throw at THROW_FEED
+        self.assertEqual(moves[1]["F"], bp.THROW_FEED)
+        self.assertAlmostEqual(moves[1]["Z"], -790.0)
+        self.assertLess(moves[1]["Y"], 0.0)
+        self.assertTrue(self.ctl.reachable(moves[1]["X"], moves[1]["Y"], moves[1]["Z"]))
         self.assertIn("release", p.c.sent)
+
+        # -Y side throws to OPPOSITE (+Y) side; grip behind Home (-80) clamps forward to THROW_BACK_X_MM
+        bp, p2 = self.picker((-80.0, -35.0, -864.0))
+        p2.drop()
+        p2.opening.join()
+        m2 = [m for m in p2.c.sent if m != "release"][-1]
+        self.assertEqual(m2["X"], bp.THROW_BACK_X_MM)
+        self.assertGreater(m2["Y"], 0.0)
+        self.assertTrue(self.ctl.reachable(m2["X"], m2["Y"], m2["Z"]))
+
+        # New rig (downstream_x=+1, belt Z=-913, drop Y=280): stays in [-100, -30], throws to OPPOSITE Y side
+        outer, inner, middle = touches(y0=282.6, y1=-265.8, z0=-913.0, zm=-913.0, z1=-913.0)
+        cal_new = rc.calibrate(150.0, 500.0, outer, inner, middle, [0.0, 280.0, -790.0],
+                               downstream_x=1.0, across_y=1.0)
+        w = bp.Walls(cal_new, present=False)
+        for sx, sy in ((-50.0, 40.0), (-50.0, -40.0), (-180.0, -230.0), (75.0, 240.0)):
+            tx, ty, tz = w.throw_point((sx, sy, -912.0), cal_new.drop)
+            self.assertAlmostEqual(tz, -790.0)
+            self.assertGreaterEqual(tx, -100.0)
+            self.assertLessEqual(tx, -bp.THROW_BACK_X_MM)
+            self.assertEqual(ty < 0, sy >= 0)   # opposite side!
+            self.assertTrue(self.ctl.reachable(tx, ty, tz))
 
     def test_throw_x_pulled_in_when_out_of_reach(self):
         bp, p = self.picker(None)
@@ -570,11 +644,180 @@ class NoWallsTest(WorkspaceTest):
         self.assertLess(abs(x), 280.0)
         self.assertFalse(self.ctl.reachable(x - 1.0, y, z))
 
-    def test_opens_past_the_belt_edge(self):
+    def test_opens_early_mid_swing(self):
         bp, p = self.picker(None)
-        z = -785.0
-        d = p.walls.open_delay((0.0, 20.0, z), (0.0, 200.0, z), 1.0)
-        self.assertAlmostEqual(d, max(1.0 - bp.DROP_EARLY_S, (110.0 + bp.DROP_PAST_WALL_MM - 20.0) / 180.0))
+        z = -813.0
+        self.assertAlmostEqual(p.walls.open_delay((0.0, 20.0, z), (0.0, 270.0, z), 0.33), 0.33 - bp.THROW_EARLY_S)
+        self.assertAlmostEqual(p.walls.open_delay((0.0, -88.0, z), (0.0, -270.0, z), 0.43), 0.43 - bp.THROW_EARLY_S)
+        # Very short move still respects THROW_MIN_DELAY_S so it lifts off the belt first
+        self.assertAlmostEqual(p.walls.open_delay((0.0, 240.0, z), (0.0, 270.0, z), 0.18), bp.THROW_MIN_DELAY_S)
+
+    def test_throw_prerotates_w_during_lift_and_points_heavy_side_outward(self):
+        import belt_pick as bp
+        # Live rig calibration: downstream_x=+1, y_edges=[+282.6, -265.8] (sy=-1), w_sign=-1 -> rot_sign=+1
+        outer, inner, middle = touches(y0=282.6, y1=-265.8, z0=-913.0, zm=-913.0, z1=-913.0)
+        cal = rc.calibrate(150.0, 500.0, outer, inner, middle, [0.0, 280.0, -790.0],
+                           downstream_x=1.0, across_y=-1.0)
+        cal.w_sign = -1.0
+        self.assertEqual(cal.y_edges, [282.6, -265.8])
+        w = bp.Walls(cal, present=False)
+        # 1. Spoon lying along belt (angle=0, heavy bowl downstream -> heavy_side=+1), pick_w=0:
+        #    Throwing to +Y -> W=+90 swings +X_rob to +Y_rob (OUTWARD).
+        #    Throwing to -Y -> W=-90 swings +X_rob to -Y_rob (OUTWARD).
+        self.assertEqual(w.throw_w_for(0.0, -50.0, 280.0, {"angle_deg": 0.0, "heavy_side": 1}), 90.0)
+        self.assertEqual(w.throw_w_for(0.0, 50.0, -280.0, {"angle_deg": 0.0, "heavy_side": 1}), -90.0)
+        self.assertEqual(w.throw_w_for(0.0, -50.0, 280.0, {"angle_deg": 0.0, "heavy_side": -1}), -90.0)
+        # 2. Angled piece (+45 deg in belt -> pick_w=-45): old shortest-turn chose -90 (INWARD!),
+        #    new logic chooses +90 so heavy_side=+1 points OUTWARD toward +Y!
+        self.assertEqual(w.throw_w_for(-45.0, -100.0, 280.0, {"angle_deg": 45.0, "heavy_side": 1}), 90.0)
+        # 3. Across-belt boundary (angle=+90 -> wrap_w(-90)=+90, heavy bowl at +y_belt = -Y_rob):
+        #    Throwing to +Y flips 180 deg to -90 (OUTWARD); throwing to -Y stays at +90 (OUTWARD).
+        self.assertEqual(w.throw_w_for(90.0, -200.0, 280.0, {"angle_deg": 90.0, "heavy_side": 1}), -90.0)
+        self.assertEqual(w.throw_w_for(90.0, 200.0, -280.0, {"angle_deg": 90.0, "heavy_side": 1}), 90.0)
+        # 4. Symmetric piece (heavy_side=0) falls back to shortest turn:
+        self.assertEqual(w.throw_w_for(-20.0, -50.0, 280.0, {"angle_deg": 20.0, "heavy_side": 0}), -90.0)
+
+        # Verify drop() pre-rotates W during Stage 1 so Stage 2 runs with W ALREADY at throw_w (dW = 0)!
+        p = recording_picker(bp, cal, pos=(-60.0, -100.0, -912.0))
+        p.walls = bp.Walls(cal, present=False)
+        p.w = -45.0
+        p._last_pick = {"angle_deg": 45.0, "heavy_side": 1}
+        p.drop()
+        p.opening.join()
+        moves = [m for m in p.c.sent if m != "release"]
+        self.assertEqual(len(moves), 2)
+        expected_robot_w = self.ctl.robot_w(90.0)
+        # Stage 1 lifts vertically AND completes the W rotation to +90 BEFORE Stage 2 starts!
+        self.assertAlmostEqual(moves[0]["W"], expected_robot_w)
+        # Stage 2 throws sideways with ZERO wrist rotation during the throw!
+        self.assertAlmostEqual(moves[1]["W"], expected_robot_w)
+        self.assertGreater(moves[1]["Y"], 0.0)
+        # Stage 1 feed is capped so W never exceeds LIFT_MAX_W_DEG_S
+        self.assertLess(moves[0]["F"], bp.LIFT_FEED)
+
+    def test_smart_same_side_throw_catches_clustered_same_side_item(self):
+        import time
+        import belt_pick as bp
+        outer, inner, middle = touches(y0=282.6, y1=-265.8, z0=-913.0, zm=-913.0, z1=-913.0)
+        cal = rc.calibrate(150.0, 500.0, outer, inner, middle, [0.0, 280.0, -790.0],
+                           downstream_x=1.0, across_y=-1.0, belt_width_mm=562.6)
+        cal.w_sign = -1.0
+        p = recording_picker(bp, cal, pos=(-60.0, 100.0, -912.0))
+        p.walls = bp.Walls(cal, present=False)
+        p.radius = bp.reach_radius(cal)
+        now = 1000.0
+        speed = 310.0
+        # 1. No upcoming object -> opposite side (-Y)
+        self.assertEqual(p._choose_throw_side((-60.0, 100.0, -912.0), next_items=[], speed=speed, now=now), -1.0)
+        # 2. Next object is on the OPPOSITE side (y_mm=450 -> Y_rob ~ -160) -> opposite side (-Y)
+        opp_nxt = {"id": 2, "y_mm": 450.0, "angle_deg": 0.0, "t_pick": now + 0.8, "line": cal.line_mm}
+        self.assertEqual(p._choose_throw_side((-60.0, 100.0, -912.0), next_items=[opp_nxt], speed=speed, now=now), -1.0)
+        # 3. Next object is on the SAME side (y_mm=120 -> Y_rob ~ +165) arriving soon -> SAME side (+Y)!
+        same_nxt = {"id": 3, "y_mm": 120.0, "angle_deg": 0.0, "t_pick": now + 0.8, "line": cal.line_mm}
+        self.assertEqual(p._choose_throw_side((-60.0, 100.0, -912.0), next_items=[same_nxt], speed=speed, now=now), 1.0)
+        # 4. Extreme edge pick (Y_rob = +245 -> dy = 35 mm < SAME_SIDE_MIN_DY_MM): MUST still throw opposite!
+        self.assertEqual(p._choose_throw_side((-60.0, 245.0, -912.0), next_items=[same_nxt], speed=speed, now=now), -1.0)
+        # 5. Verify drop() actually throws to +280 AND points heavy_side=+1 (angle=0) outward (+90)!
+        p.w = 0.0
+        p._last_pick = {"angle_deg": 0.0, "heavy_side": 1}
+        p.drop(next_items=[dict(same_nxt, t_pick=time.time() + 0.8)], speed=speed)
+        p.opening.join()
+        moves = [m for m in p.c.sent if m != "release"]
+        self.assertEqual(len(moves), 2)
+        self.assertGreater(moves[1]["Y"], 200.0)
+        self.assertAlmostEqual(moves[0]["W"], self.ctl.robot_w(90.0))
+        self.assertAlmostEqual(moves[1]["W"], self.ctl.robot_w(90.0))
+
+    def test_smooth_pick_direct_intercept_and_dw_route_time(self):
+        import belt_pick as bp
+        outer, inner, middle = touches(y0=282.6, y1=-265.8, z0=-913.0, zm=-913.0, z1=-913.0)
+        cal = rc.calibrate(150.0, 500.0, outer, inner, middle, [0.0, 280.0, -790.0],
+                           downstream_x=1.0, across_y=-1.0, belt_width_mm=562.6)
+        p = recording_picker(bp, cal, pos=(-50.0, 0.0, -860.0))
+        p.walls = bp.Walls(cal, present=False)
+        p.w = -90.0
+        # Short move with a 180-deg W turn must include wrist rotation time so plan_hover doesn't arrive late!
+        t_no_turn = p.route_time((-50.0, 0.0, -860.0), (-40.0, 10.0, -860.0), -90.0, slow_turns=False)
+        t_big_turn = p.route_time((-50.0, 0.0, -860.0), (-40.0, 10.0, -860.0), 90.0, slow_turns=False)
+        self.assertGreater(t_big_turn, t_no_turn + 0.2)
+
+    def test_scurve_blending_and_spin_avoiding_throw_side(self):
+        import belt_pick as bp
+        outer, inner, middle = touches(y0=282.6, y1=-265.8, z0=-913.0, zm=-913.0, z1=-913.0)
+        cal = rc.calibrate(150.0, 500.0, outer, inner, middle, [0.0, 280.0, -790.0],
+                           downstream_x=1.0, across_y=-1.0, belt_width_mm=562.6)
+        cal.w_sign = -1.0
+        p = recording_picker(bp, cal, pos=(-80.0, -195.0, -912.0))
+        p.walls = bp.Walls(cal, present=False)
+        p.w = -80.0
+        # Piece at Y=-195, w=-80, heavy_side=+1 (angle=80 -> points toward -Y!):
+        # Throwing opposite (+280) would force a 170-deg spin; same side (-280, dy=85 >= 75) needs only 10 deg!
+        pick = {"angle_deg": 80.0, "heavy_side": 1, "max_stone_mm": 0.0}
+        side = p._choose_throw_side((-80.0, -195.0, -912.0), pick_w=-80.0, pick=pick, next_items=[])
+        self.assertEqual(side, -1.0)
+        p._last_pick = pick
+        p.drop(next_items=[])
+        p.opening.join()
+        moves = [m for m in p.c.sent if m != "release"]
+        self.assertEqual(len(moves), 2)
+        # Stage 1 -> Stage 2 velocity blending (S/E) and S-curve jerk (J) sent cleanly
+        self.assertEqual(moves[0]["J"], bp.LIFT_JERK)
+        self.assertEqual(moves[1]["J"], bp.THROW_JERK)
+        self.assertGreater(moves[0]["E"], 100.0)
+        self.assertAlmostEqual(moves[1]["S"], moves[0]["E"])
+        self.assertEqual(moves[1]["E"], bp.STOP_VEL)
+        # Short 85 mm throw keeps full Stage 2 runway; mid-belt throw swoops gently toward drop!
+        self.assertAlmostEqual(moves[0]["Y"], -195.0)
+        p2 = recording_picker(bp, cal, pos=(-80.0, -40.0, -912.0))
+        p2.walls = bp.Walls(cal, present=False)
+        p2.w = -60.0
+        p2._last_pick = {"angle_deg": 60.0, "heavy_side": 1, "max_stone_mm": 0.0}
+        p2.drop(next_items=[])
+        p2.opening.join()
+        m2 = [m for m in p2.c.sent if m != "release"]
+        self.assertLess(m2[0]["Y"], -40.0)   # swoop lift curved toward -280!
+
+    def test_direct_single_arc_throw_and_edge_next_item_targeting(self):
+        import belt_pick as bp
+        outer, inner, middle = touches(y0=282.6, y1=-265.8, z0=-913.0, zm=-913.0, z1=-913.0)
+        cal = rc.calibrate(150.0, 500.0, outer, inner, middle, [0.0, 280.0, -790.0],
+                           downstream_x=1.0, across_y=-1.0, belt_width_mm=562.6)
+        cal.w_sign = -1.0
+        # 1. Piece already near W=-90 (|dW|=10 <= 25) on clear belt (max_stone_mm=0) with >=100 mm runway:
+        #    merges Stage 1 + Stage 2 into ONE direct swooping throw (1 G01 instead of 2)!
+        p = recording_picker(bp, cal, pos=(-80.0, 50.0, -912.0))
+        p.walls = bp.Walls(cal, present=False)
+        p.w = -80.0
+        p._last_pick = {"angle_deg": 80.0, "heavy_side": 1, "max_stone_mm": 0.0}
+        p.drop(next_items=[])
+        p.opening.join()
+        moves = [m for m in p.c.sent if m != "release"]
+        self.assertEqual(len(moves), 1)
+        self.assertEqual(moves[0]["F"], bp.THROW_FEED)
+        self.assertLess(moves[0]["Y"], -200.0)
+
+        # 2. Same piece WITH a 25 mm stone nearby MUST still do 2-stage vertical lift first!
+        p_st = recording_picker(bp, cal, pos=(-80.0, 50.0, -912.0))
+        p_st.walls = bp.Walls(cal, present=False)
+        p_st.w = -80.0
+        p_st._last_pick = {"angle_deg": 80.0, "heavy_side": 1, "max_stone_mm": 25.0}
+        p_st.drop(next_items=[])
+        p_st.opening.join()
+        moves_st = [m for m in p_st.c.sent if m != "release"]
+        self.assertEqual(len(moves_st), 2)
+
+        # 3. Item 1 near middle (Y=-30), Item 2 near the -Y edge (y_mm=510 -> Y_rob~-215):
+        #    throws Item 1 to -280 (right next to the edge item!) instead of opposite (+280)!
+        now = 1000.0
+        edge_nxt = {"id": 9, "y_mm": 510.0, "angle_deg": 0.0, "t_pick": now + 1.4, "line": cal.line_mm}
+        side = p._choose_throw_side((-80.0, -30.0, -912.0), pick_w=0.0, pick={"angle_deg": 0.0, "heavy_side": 0},
+                                    next_items=[edge_nxt], speed=370.0, now=now)
+        self.assertEqual(side, -1.0)
+
+
+
+
+
 
 
 class PlanHoverTest(WorkspaceTest):
@@ -672,6 +915,55 @@ class FitWTest(unittest.TestCase):
         self.assertAlmostEqual(offset, 2.0, places=6)
 
 
+    def test_holds_off_small_item_while_bigger_pending_item_finishes_grip(self):
+        import time
+        import belt_pick as bp
+        outer, inner, middle = touches(y0=282.6, y1=-265.8, z0=-913.0, zm=-913.0, z1=-913.0)
+        cal = rc.calibrate(150.0, 500.0, outer, inner, middle, [0.0, 280.0, -790.0],
+                           downstream_x=1.0, across_y=-1.0, belt_width_mm=562.6)
+        p = recording_picker(bp, cal, pos=(-100.0, 0.0, -790.0))
+        p.walls = bp.Walls(cal, present=False)
+        p.radius = bp.reach_radius(cal)
+        now = time.time()
+        payload = {
+            "speed_mm_s": 370.0, "pick_line_mm": cal.line_mm,
+            "picks": [
+                {"id": 1, "y_mm": 280.0, "angle_deg": 0.0, "area_mm2": 500.0, "grip_status": "ok", "t_pick": now + 0.10},
+                {"id": 2, "y_mm": 480.0, "angle_deg": 0.0, "area_mm2": 3200.0, "grip_status": "pending", "t_pick": now + 0.35},
+            ],
+        }
+        old_fetch, bp.fetch = bp.fetch, (lambda: payload)
+        try:
+            pick, _, _ = p.choose(set())
+        finally:
+            bp.fetch = old_fetch
+        self.assertIsNone(pick)
+        self.assertIn("bigger", p.idle)
+
+    def test_hybrid_push_edges_only_triggers_near_edges_at_10mm_above_belt(self):
+        import belt_pick as bp
+        outer, inner, middle = touches(y0=282.6, y1=-265.8, z0=-913.0, zm=-913.0, z1=-913.0)
+        cal = rc.calibrate(150.0, 500.0, outer, inner, middle, [0.0, 280.0, -790.0],
+                           downstream_x=1.0, across_y=-1.0, belt_width_mm=562.6)
+        p = recording_picker(bp, cal, pos=(-100.0, 0.0, -790.0))
+        p.walls = bp.Walls(cal, present=False)
+        p.push_edges = True
+        # Middle item (y_mm=280 -> Y_rob~+8): NOT pushed (normal pick & throw)
+        self.assertFalse(p.should_push_edge({"y_mm": 280.0}))
+        # Round/compact edge item (no angle or elongation<=2.2) -> PUSHED!
+        self.assertTrue(p.should_push_edge({"y_mm": 80.0, "obj_length_mm": 45.0, "obj_width_mm": 30.0, "angle_deg": 75.0}))
+        # Straight edge item lying along belt (|angle|<=40 deg) -> PUSHED broadside!
+        self.assertTrue(p.should_push_edge({"y_mm": 490.0, "obj_length_mm": 140.0, "obj_width_mm": 16.0, "angle_deg": 25.0}))
+        # Straight edge item pointing ACROSS belt (|angle|=75 deg) -> NOT pushed (picked & thrown instead!)
+        self.assertFalse(p.should_push_edge({"y_mm": 490.0, "obj_length_mm": 140.0, "obj_width_mm": 16.0, "angle_deg": 75.0}))
+        # Edge item blocked by tall stone (25 mm >= 18 mm) -> NOT pushed (picked & thrown over stone!)
+        self.assertFalse(p.should_push_edge({"y_mm": 80.0, "obj_length_mm": 45.0, "obj_width_mm": 30.0, "max_stone_mm": 25.0}))
+        # Sweep stays strictly >= belt + 10 mm and sweeps toward nearer edge
+        pl = p.plan_push_edge(cal.line_mm - 80.0, 80.0, 370.0)
+        self.assertIsNotNone(pl)
+        self.assertEqual(pl["edge_side"], 1.0)
+        self.assertGreaterEqual(pl["z_push"], -913.0 + 4.9)
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -711,3 +1003,38 @@ class GripWaitTest(WorkspaceTest):
             self.assertFalse(bp.grip_wait({"id": 2, "grip_status": "ok", "conf": 0.8}, done))
         finally:
             bp.PICK_MIN_CONF = old
+
+
+class SizePriorityTest(WorkspaceTest):
+    def picker(self):
+        import belt_pick as bp
+        outer, inner, middle = touches(y0=282.6, y1=-265.8, z0=-915.0, zm=-915.0, z1=-915.0)
+        cal = rc.calibrate(600.0, 667.1, outer, inner, middle, [0.0, 280.0, -790.0],
+                           downstream_x=1.0, across_y=1.0, belt_width_mm=562.6)
+        c = types.SimpleNamespace(robot_cmd=lambda cmd: (True, []), pos=(-240.0, 8.0, -786.0), at_home=False, att=None)
+        p = bp.Picker(c, cal)
+        p.walls = bp.Walls(cal, present=False)
+        p.radius = bp.reach_radius(cal)
+        p.close_s = 0.1
+        return bp, p
+
+    def test_picks_earlier_small_when_both_can_be_caught(self):
+        bp, p = self.picker()
+        now = 1000.0
+        small = {"id": 1, "line": p.cal.line_mm, "t_pick": now + 1.2, "y_mm": 280.0, "angle_deg": 0.0, "area_mm2": 400.0, "length_mm": 40.0}
+        big = {"id": 2, "line": p.cal.line_mm, "t_pick": now + 4.0, "y_mm": 280.0, "angle_deg": 0.0, "area_mm2": 3000.0, "length_mm": 120.0}
+        cands = [(small, *p.plan_hover(small, 200.0, now=now)), (big, *p.plan_hover(big, 200.0, now=now))]
+        chosen = p._select_by_size(cands, 200.0, now)
+        self.assertEqual(chosen[0]["id"], 1)
+
+    def test_prioritizes_bigger_when_picking_smaller_would_miss_bigger(self):
+        bp, p = self.picker()
+        now = 1000.0
+        small = {"id": 1, "line": p.cal.line_mm, "t_pick": now + 0.05, "y_mm": 200.0, "angle_deg": 0.0, "area_mm2": 400.0, "length_mm": 40.0}
+        big = {"id": 2, "line": p.cal.line_mm, "t_pick": now + 0.20, "y_mm": 360.0, "angle_deg": 20.0, "area_mm2": 3000.0, "length_mm": 120.0}
+        p1 = p.plan_hover(small, 250.0, now=now)
+        p2 = p.plan_hover(big, 250.0, now=now)
+        self.assertIsNotNone(p1)
+        self.assertIsNotNone(p2)
+        chosen = p._select_by_size([(small, *p1), (big, *p2)], 250.0, now)
+        self.assertEqual(chosen[0]["id"], 2)

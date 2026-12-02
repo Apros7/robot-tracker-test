@@ -340,7 +340,7 @@ class ServoGripper(FingerGripper):
         sys.path.insert(0, GRIPPER_DIR)
         from gripper_v2_control import OPEN_DEG, Gripper
         # No port given: auto-detection only matches the CH343 adapter (1a86:55d3).
-        # /dev/ttyUSB0 is the robot's CH340 and /dev/ttyACM0 the Arduino Uno - never pass those.
+        # The robot (a Teensy) and the conveyor's Arduino are on /dev/ttyACM* / ttyUSB* - never pass those.
         try:
             self.g = Gripper()
         except (RuntimeError, OSError) as e:
@@ -521,6 +521,28 @@ def choose_conveyor_speed():
 # =================== port detection ===================
 
 def find_devices(att, conv):
+    """Open the attachment, then find the robot, the attachment's Arduino and the conveyor.
+    Returns the robot's serial port. On failure (robot not found, port error) everything this
+    opened is let go again (`att.close()`, ports closed) before the exception goes on, so a caller
+    that stays alive (the touchscreen menu) can retry: before, the valve's GPIO line stayed held
+    and every later Home failed with "line 105 is held by another program"."""
+    try:
+        return _find_devices(att, conv)
+    except BaseException:
+        for s in {att.ser, conv.ser} - {None}:
+            try:
+                s.close()
+            except Exception:
+                pass
+        att.ser = conv.ser = None
+        try:
+            att.close()
+        except Exception:
+            pass
+        raise
+
+
+def _find_devices(att, conv):
     att.open()
     robot = open_port(ROBOT_PORT) if ROBOT_PORT else None
     if att.port:
@@ -651,6 +673,45 @@ class Controller:
                 lines.append(line)
             print(f"  ! no Ok for '{cmd}'")
             return False, lines
+
+    def robot_cmds(self, cmds, timeout=30, on_each=None):
+        """Pipeline multiple G01 commands into Delta X S's motion queue in one USB write so
+        consecutive moves blend with continuous E->S velocity and zero USB pause between segments.
+        Calls on_each(idx) as each command's Ok arrives. Returns (ok, all_lines)."""
+        if not cmds:
+            return True, []
+        with self.robot_lock:
+            if not serial_alive(self.robot):
+                raise OSError("robot USB serial port disconnected")
+            self.robot.reset_input_buffer()
+            payload = ("\n".join(cmds) + "\n").encode()
+            self.robot.write(payload)
+            all_lines = []
+            for idx, cmd in enumerate(cmds):
+                lines = []
+                end = time.time() + timeout
+                got_ok = False
+                while time.time() < end:
+                    line = self.robot.readline().decode(errors="ignore").strip()
+                    if not line:
+                        if not serial_alive(self.robot):
+                            raise OSError("robot USB serial port disconnected")
+                        continue
+                    if line.lower().startswith("ok"):
+                        got_ok = True
+                        break
+                    if any(word in line.lower() for word in REFUSED):
+                        print(f"  robot: {line}")
+                        all_lines.extend(lines + [line])
+                        return False, all_lines
+                    lines.append(line)
+                all_lines.extend(lines)
+                if not got_ok:
+                    print(f"  ! no Ok for pipelined '{cmd}'")
+                    return False, all_lines
+                if on_each is not None:
+                    on_each(idx)
+            return True, all_lines
 
     def home(self):
         # G01 instead of G28, so the rotation axis (W) never turns

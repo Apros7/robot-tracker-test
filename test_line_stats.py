@@ -35,7 +35,7 @@ class LineStatsTest(unittest.TestCase):
         self.clock = Clock(time.mktime((2026, 11, 26, 12, 0, 0, 0, 0, -1)))
         self.s = line_stats.LineStats(self.path, self.clock)
 
-    def test_counts_picks_and_skips_with_reasons(self):
+    def test_counts_picks_and_skips(self):
         self.s.start_run()
         for line in RUN:
             self.clock.t += 1
@@ -43,9 +43,6 @@ class LineStatsTest(unittest.TestCase):
         snap = self.s.snapshot()
         self.assertEqual((snap["run"]["picks"], snap["run"]["skipped"]), (2, 3))
         self.assertEqual((snap["today"]["picks"], snap["today"]["skipped"]), (2, 3))
-        texts = [e["text"] for e in snap["events"]]
-        self.assertEqual(texts[:5], ["Picked object 34", "Object 33: No grip point", "Object 32: Out of reach",
-                                     "Object 31: Out of reach", "Picked object 30"])
 
     def test_lines_outside_a_run_are_ignored(self):
         for line in RUN:
@@ -82,7 +79,39 @@ class LineStatsTest(unittest.TestCase):
         self.assertEqual(again.snapshot()["today"]["picks"], 2)
         self.clock.t += 86400
         self.assertEqual(again.snapshot()["today"]["picks"], 0)
-        self.assertEqual(json.loads(self.path.read_text())["picks"], 0)
+        self.assertEqual(json.loads(self.path.read_text())["days"]["2026-11-27"]["picks"], 0)
+
+    def run_day(self, picks, objects):
+        self.s.start_run()
+        self.s.objects(0)
+        self.s.objects(objects)
+        for line in ["  to drop-off X0 Y200 Z-730"] * picks:
+            self.s.line(line)
+        self.s.end_run(0)
+        self.s.last_objects = None
+
+    def test_week_and_month_sum_the_days(self):
+        # 2026-11-26 is a Thursday: 30 Nov (Monday) starts a new week, 1 Dec a new month
+        self.run_day(2, 10)               # Thu 26 Nov
+        self.clock.t += 86400
+        self.run_day(3, 10)               # Fri 27 Nov
+        p = self.s.snapshot()["periods"]
+        self.assertEqual((p["today"]["picks"], p["week"]["picks"], p["month"]["picks"]), (3, 5, 5))
+        self.assertEqual((p["today"]["share"], p["week"]["share"]), (30, 25))
+        self.clock.t += 3 * 86400         # Mon 30 Nov
+        self.run_day(1, 4)
+        p = self.s.snapshot()["periods"]
+        self.assertEqual((p["today"]["picks"], p["week"]["picks"], p["month"]["picks"]), (1, 1, 6))
+        self.clock.t += 86400             # Tue 1 Dec
+        p = line_stats.LineStats(self.path, self.clock).snapshot()["periods"]
+        self.assertEqual((p["today"]["picks"], p["week"]["picks"], p["month"]["picks"]), (0, 1, 0))
+        self.assertIsNone(p["month"]["share"])
+
+    def test_reads_the_old_one_day_file(self):
+        self.path.write_text(json.dumps({"date": "2026-11-26", "picks": 4, "skipped": 1, "objects": 8,
+                                         "runs": 1, "sorting_s": 60.0}))
+        p = line_stats.LineStats(self.path, self.clock).snapshot()["periods"]
+        self.assertEqual((p["today"]["picks"], p["today"]["share"]), (4, 50))
 
 
 if __name__ == "__main__":
